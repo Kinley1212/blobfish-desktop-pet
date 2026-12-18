@@ -519,6 +519,9 @@ final class PetView: NSView, CALayerDelegate {
             syncAnimationDisplayLink()
         }
     }
+    var aiUsageReading: AIUsageReading? {
+        didSet { invalidateOverlay() }
+    }
     var performancePanelSide = "left" {
         didSet { if oldValue != performancePanelSide { invalidateOverlay() } }
     }
@@ -863,6 +866,9 @@ final class PetView: NSView, CALayerDelegate {
         drawCompletionEffect()
         drawTimerDisplay(in: layout)
         drawPerformancePanel(in: layout)
+        if let aiUsageReading, let rect = layout.aiUsagePanelRect {
+            AIUsagePanel.draw(aiUsageReading, in: rect, locale: locale, grassTheme: characterID == "grass-buddy")
+        }
         drawSpeechBubble(in: layout)
         drawTaskBubble(in: layout)
         drawClockAlert(in: layout)
@@ -899,7 +905,8 @@ final class PetView: NSView, CALayerDelegate {
             performancePanelVerticalPosition: performancePanelVerticalPosition,
             performancePanelDistance: performancePanelDistance,
             reservedRects: reservedOverlayRects,
-            prioritizeOwnerSpeech: prioritizeDialogueSpeech
+            prioritizeOwnerSpeech: prioritizeDialogueSpeech,
+            aiUsagePanelSize: aiUsageReading.map(AIUsagePanel.size)
         ))
     }
 
@@ -1409,36 +1416,8 @@ final class PetView: NSView, CALayerDelegate {
         )
         let visualScale = min(1.5, max(0.65, rect.height / 90))
         let grassTheme = characterID == "grass-buddy"
-        let background = grassTheme
-            ? NSColor(srgbRed: 0.977, green: 0.982, blue: 0.934, alpha: 0.94)
-            : NSColor(srgbRed: 1, green: 0.969, blue: 0.976, alpha: 0.94)
-        let outline = grassTheme
-            ? NSColor(srgbRed: 0.49, green: 0.55, blue: 0.31, alpha: 0.28)
-            : NSColor(srgbRed: 0.78, green: 0.49, blue: 0.58, alpha: 0.25)
-        let track = grassTheme
-            ? NSColor(srgbRed: 0.933, green: 0.941, blue: 0.847, alpha: 0.9)
-            : NSColor(srgbRed: 0.973, green: 0.910, blue: 0.929, alpha: 0.9)
-        let systemColor = grassTheme
-            ? NSColor(srgbRed: 0.804, green: 0.831, blue: 0.565, alpha: 0.92)
-            : NSColor(srgbRed: 0.945, green: 0.804, blue: 0.839, alpha: 0.94)
-        let appColor = grassTheme
-            ? NSColor(srgbRed: 0.39, green: 0.48, blue: 0.23, alpha: 0.98)
-            : NSColor(srgbRed: 0.78, green: 0.49, blue: 0.58, alpha: 0.98)
-        let textColor = NSColor(srgbRed: 0.29, green: 0.36, blue: 0.35, alpha: 1)
-        let cornerRadius = 8 * visualScale
-        let path = NSBezierPath(roundedRect: rect, xRadius: cornerRadius, yRadius: cornerRadius)
-        NSGraphicsContext.saveGraphicsState()
-        let shadow = NSShadow()
-        shadow.shadowBlurRadius = 5 * visualScale
-        shadow.shadowOffset = NSSize(width: 0, height: -1.5 * visualScale)
-        shadow.shadowColor = NSColor(calibratedRed: 0.15, green: 0.21, blue: 0.20, alpha: 0.10)
-        shadow.set()
-        background.setFill()
-        path.fill()
-        NSGraphicsContext.restoreGraphicsState()
-        outline.setStroke()
-        path.lineWidth = 1
-        path.stroke()
+        let style = PerformancePanelStyle(grassTheme: grassTheme)
+        style.drawBackground(in: rect, scale: visualScale)
 
         let columns = [
             ("CPU", cpuTotal, cpuApp, 0.0),
@@ -1452,10 +1431,10 @@ final class PetView: NSView, CALayerDelegate {
                 app: column.2,
                 centerX: centerX,
                 panelRect: rect,
-                trackColor: track,
-                systemColor: systemColor,
-                appColor: appColor,
-                textColor: textColor,
+                trackColor: style.track,
+                systemColor: style.systemColor,
+                appColor: style.appColor,
+                textColor: style.textColor,
                 grassTheme: grassTheme,
                 visualScale: visualScale,
                 decorationDelay: column.3
@@ -1470,7 +1449,7 @@ final class PetView: NSView, CALayerDelegate {
                     ofSize: max(5.5, 7 * visualScale),
                     weight: .medium
                 ),
-                .foregroundColor: textColor.withAlphaComponent(0.76),
+                .foregroundColor: style.textColor.withAlphaComponent(0.76),
             ]
         )
     }
@@ -1519,17 +1498,11 @@ final class PetView: NSView, CALayerDelegate {
             width: barWidth,
             height: max(10, barTop - barBottom)
         )
-        trackColor.setFill()
-        NSBezierPath(roundedRect: bar, xRadius: barWidth / 2, yRadius: barWidth / 2).fill()
+        PerformancePanelStyle.drawBar(in: bar, color: trackColor)
         let totalHeight = bar.height * CGFloat(nested.total / 100)
         if totalHeight > 0 {
             let fill = CGRect(x: bar.minX, y: bar.minY, width: bar.width, height: max(1, totalHeight))
-            systemColor.setFill()
-            NSBezierPath(
-                roundedRect: fill,
-                xRadius: min(barWidth / 2, fill.height / 2),
-                yRadius: min(barWidth / 2, fill.height / 2)
-            ).fill()
+            PerformancePanelStyle.drawBar(in: fill, color: systemColor)
         }
         let appHeight = min(totalHeight, bar.height * CGFloat(nested.app / 100))
         if appHeight > 0 {
@@ -1539,12 +1512,7 @@ final class PetView: NSView, CALayerDelegate {
                 width: bar.width,
                 height: max(1.5 * visualScale, appHeight)
             )
-            appColor.setFill()
-            NSBezierPath(
-                roundedRect: fill,
-                xRadius: min(barWidth / 2, fill.height / 2),
-                yRadius: min(barWidth / 2, fill.height / 2)
-            ).fill()
+            PerformancePanelStyle.drawBar(in: fill, color: appColor)
         }
         drawPerformanceDecoration(
             at: NSPoint(x: centerX, y: bar.minY + max(2, totalHeight)),

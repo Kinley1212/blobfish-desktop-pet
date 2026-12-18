@@ -1597,6 +1597,7 @@ final class PetPanelController {
     }
 
     func updatePerformance(_ sample: PerformanceSample?) { overlayView.performanceSample = sample }
+    func updateAIUsage(_ reading: AIUsageReading?) { overlayView.aiUsageReading = reading }
 
     func updateUnreadCount(_ count: Int, indicatorID: String? = nil) {
         if let indicatorID {

@@ -39,6 +39,7 @@ struct AppConfig: Codable, Equatable {
     struct Startup: Codable, Equatable { var launchAtLogin: Bool }
     struct Performance: Codable, Equatable {
         var panelEnabled: Bool
+        var aiUsageEnabled: Bool
         var autoQuitEnabled: Bool
         var memoryLimitMb: Double
         var panelSide: String
@@ -92,6 +93,7 @@ struct AppConfig: Codable, Equatable {
         startup: Startup(launchAtLogin: false),
         performance: Performance(
             panelEnabled: false,
+            aiUsageEnabled: false,
             autoQuitEnabled: false,
             memoryLimitMb: 1024,
             panelSide: "left",

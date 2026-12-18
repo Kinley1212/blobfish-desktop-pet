@@ -115,6 +115,7 @@ struct PetSceneLayoutInput {
     let performancePanelDistance: Double
     var reservedRects: [CGRect] = []
     var prioritizeOwnerSpeech = false
+    var aiUsagePanelSize: CGSize? = nil
 }
 
 struct PetSceneLayout: Equatable {
@@ -126,9 +127,10 @@ struct PetSceneLayout: Equatable {
     let ownerFriendBubbleRects: [CGRect]
     let visitorFriendBubbleRects: [CGRect]
     let performancePanelRect: CGRect?
+    let aiUsagePanelRect: CGRect?
 
     var overlayRects: [CGRect] {
-        [timerRect, visitStatusRect, clockAlertRect, taskStackRect, ownerSpeechRect, performancePanelRect]
+        [timerRect, visitStatusRect, clockAlertRect, taskStackRect, ownerSpeechRect, performancePanelRect, aiUsagePanelRect]
             .compactMap { $0 }
             + ownerFriendBubbleRects
             + visitorFriendBubbleRects
@@ -444,6 +446,22 @@ enum PetSceneLayoutCoordinator {
             )
         }
 
+        let aiUsagePanelRect = input.aiUsagePanelSize.map { size in
+            place(
+                size: size,
+                around: formation,
+                in: container,
+                avoiding: occupied + [performancePanelRect].compactMap { $0 },
+                preferred: performanceCandidates(
+                    size: size,
+                    anchor: formation,
+                    side: input.performancePanelSide,
+                    verticalPosition: input.performancePanelVerticalPosition,
+                    distance: input.performancePanelDistance
+                )
+            )
+        }
+
         return PetSceneLayout(
             timerRect: timerRect,
             visitStatusRect: visitStatusRect,
@@ -452,7 +470,8 @@ enum PetSceneLayoutCoordinator {
             ownerSpeechRect: ownerSpeechRect,
             ownerFriendBubbleRects: ownerFriendBubbleRects,
             visitorFriendBubbleRects: visitorFriendBubbleRects,
-            performancePanelRect: performancePanelRect
+            performancePanelRect: performancePanelRect,
+            aiUsagePanelRect: aiUsagePanelRect
         )
     }
 
