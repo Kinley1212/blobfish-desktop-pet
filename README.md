@@ -12,7 +12,7 @@ A blobfish that lives on your macOS desktop — it swims, mutters, reminds you t
 ![platform](https://img.shields.io/badge/platform-macOS-1f2328?style=flat-square)
 ![native](https://img.shields.io/badge/native-Swift%20%2F%20AppKit-f05138?style=flat-square)
 ![macOS](https://img.shields.io/badge/macOS-%E2%89%A513.0-1f2328?style=flat-square)
-![version](https://img.shields.io/badge/version-2.9.1-c87d95?style=flat-square)
+![version](https://img.shields.io/badge/version-2.10.0-c87d95?style=flat-square)
 
 </div>
 
@@ -63,6 +63,7 @@ A blobfish that lives on your macOS desktop — it swims, mutters, reminds you t
 - 工作日早晨 / 休息日白天的每日首次问候
 - Codex / Claude Code 任务状态桥接，任务完成可播放系统提示音
 - 锁屏唤醒、低电量提醒、日历日程提醒（日历默认关闭）
+- 在「设置 → 性能与更新」开启「显示 AI 用量」即可显示 Codex、Claude Code 与 Antigravity 的剩余额度、重置时间及倒计时。需要在「应用程序」中安装并运行 [UsageNow](https://github.com/usagenow/usagenow/releases/latest)，启用对应来源；Claude Code 需要单独开启实验性额度查询。
 
 **鱼鱼传话**
 
@@ -217,6 +218,7 @@ Accessories can be resized and repositioned, and **each piece remembers its own 
 - A first greeting of the day, separately configurable for workdays and days off
 - Codex / Claude Code task-status bridge, with an optional system chime on completion
 - Wake-from-lock, low-battery and calendar reminders (calendar is off by default)
+- Enable **Show AI usage** in Settings → Performance & Updates to see Codex, Claude Code and Antigravity quota, reset times and countdowns. Install and run [UsageNow](https://github.com/usagenow/usagenow/releases/latest) from Applications and enable those sources, including Claude Code’s experimental quota option.
 
 **Extensible**
 
