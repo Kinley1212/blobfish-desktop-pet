@@ -1,4 +1,16 @@
-const { app, BrowserWindow, screen, ipcMain, Tray, Menu, nativeImage, powerMonitor, shell, net } = require('electron');
+const {
+  app,
+  BrowserWindow,
+  screen,
+  ipcMain,
+  Tray,
+  Menu,
+  nativeImage,
+  nativeTheme,
+  powerMonitor,
+  shell,
+  net,
+} = require('electron');
 const crypto = require('crypto');
 const { execFile } = require('child_process');
 const fs = require('fs');
@@ -10,9 +22,9 @@ const {
   shouldPauseMovement,
 } = require('./core/activity-gates');
 const { AgentBridge } = require('./core/agent-bridge');
-const { BatteryThresholdTracker, readMacBattery } = require('./core/battery-monitor');
+const { BatteryThresholdTracker, readBattery } = require('./core/battery-monitor');
 const { CalendarService } = require('./core/calendar-service');
-const { getNextAlarmOccurrence } = require('./core/clock-engine');
+const { getNextAlarmOccurrence, shouldShowClockAccessory } = require('./core/clock-engine');
 const { ClockService } = require('./core/clock-service');
 const { ClockStore } = require('./core/clock-store');
 const { ConnectionHealthTracker } = require('./core/connection-health');
@@ -20,7 +32,7 @@ const { ConfigStore, DEFAULT_CONFIG } = require('./core/config-store');
 const { comparePluginVersions, IntegrationManager, PLUGIN_NAME } = require('./core/integration-manager');
 const { loadCharacterPack } = require('./core/pack-loader');
 const { loadAccessoryCatalog } = require('./core/accessory-loader');
-const { loadDialoguePackSafe } = require('./core/dialogue-loader');
+const { getTuning, normalizeAccessories } = require('./core/accessory-model');
 const { loadLanguagePack } = require('./core/language-pack-loader');
 const {
   preparePetConfigForSave,
@@ -31,11 +43,20 @@ const {
   PET_BOTTOM_MARGIN,
   PET_WINDOW_HEIGHT,
   PET_WINDOW_WIDTH,
+  calculatePetHomePlacement,
   calculatePetMetrics,
   calculatePetRecoveryPlacement,
   calculateVerticalRoamPlacement,
   getMaxPetScale,
 } = require('./core/pet-window-geometry');
+const {
+  calculateClockPropRect,
+  calculateSceneFrame,
+  clampRectToContainer,
+  parseSvgViewBox,
+  selectWorkArea,
+  unionRects,
+} = require('./core/pet-scene-layout');
 const { PhraseEngine } = require('./core/phrase-engine');
 const { ReminderScheduler, isInQuietHours } = require('./core/reminder-scheduler');
 const { CalendarEasterEggScheduler } = require('./core/calendar-easter-eggs');
@@ -53,6 +74,7 @@ const { buildPerformanceSample } = require('./core/performance-monitor');
 const { SpeechQueue } = require('./core/speech-queue');
 const { SPEECH_DURATION_MS } = require('./core/speech-timing');
 const { StartupGreetingStore, getStartupGreeting } = require('./core/startup-greeting');
+const { loginItemOptions } = require('./core/startup-launch');
 const { bindGracefulWindowClose, isLiveWindow } = require('./core/window-lifecycle');
 const { formatProviderTaskSummary } = require('./core/task-menu-summary');
 const { t: translateUi } = require('./core/ui-i18n');
@@ -65,6 +87,7 @@ const {
 const { TaskLeasePollEpoch } = require('./core/task-lease-poll-epoch');
 const { getTaskSoundCue } = require('./core/task-transition-effects');
 const { ProcessedAgentEvents, TaskTracker } = require('./core/task-tracker');
+const { createProductProfile } = require('./core/product-profile');
 const {
   LATEST_RELEASE_URL,
   LATEST_MANIFEST_URL,
@@ -78,12 +101,23 @@ const {
   selectReleaseUpdate,
   withUpdateTimeout,
 } = require('./core/github-release-updater');
+const {
+  WINDOWS_MANIFEST_URL,
+  buildWindowsGitHubUserAgent,
+  downloadWindowsInstaller,
+  launchWindowsInstaller,
+  selectWindowsManifestUpdate,
+  selectWindowsReleaseUpdate,
+} = require('./core/windows-release-updater');
 const { version: appVersion } = require('../package.json');
 
 const userDataRoot = app.getPath('appData');
-const appDisplayName = `水滴鱼Pro${appVersion}`;
+const appDisplayName = process.platform === 'win32' ? '水滴鱼 Windows 本地版' : `水滴鱼Pro${appVersion}`;
 const githubUserAgent = buildGitHubUserAgent(appVersion);
 const isMacOS = process.platform === 'darwin';
+const isWindows = process.platform === 'win32';
+const windowsGithubUserAgent = buildWindowsGitHubUserAgent(appVersion);
+const productProfile = createProductProfile(process.platform);
 app.setName(appDisplayName);
 app.setPath('userData', path.join(userDataRoot, 'BlobfishDesktopPet'));
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
@@ -114,7 +148,14 @@ const ACCESSORIES_ROOT = path.join(__dirname, 'packs', 'accessories');
 // The wardrobe is static art, so it is read once and shared by every window.
 const accessoryCatalog = loadAccessoryCatalog(ACCESSORIES_ROOT);
 const DIALOGUES_ROOT = path.join(__dirname, 'packs', 'dialogues');
-let dialoguePack = loadDialoguePackSafe(DIALOGUES_ROOT, DEFAULT_LANGUAGE_PACK_ID);
+function loadDialoguePackForLanguage(languagePackId) {
+  if (!productProfile.features.petDialogue) return null;
+  // Keep the whole dialogue implementation out of the Windows Local module
+  // graph so its HTML, packs and mini-games can be omitted from that package.
+  const { loadDialoguePackSafe } = require('./core/dialogue-loader');
+  return loadDialoguePackSafe(DIALOGUES_ROOT, languagePackId);
+}
+let dialoguePack = loadDialoguePackForLanguage(DEFAULT_LANGUAGE_PACK_ID);
 let characterPack = loadCharacterPack(CHARACTERS_ROOT, DEFAULT_CHARACTER_PACK_ID);
 const SPEECH_PRIORITY = Object.freeze({
   idle: 10,
@@ -161,11 +202,19 @@ const FLING_STOP_SPEED = 0.5;
 const THROW_POWER = 1.35;
 
 let win;
+let sceneWin;
+let sceneReady = false;
+let sceneWindowFrame = null;
+let activeSceneSpeech = null;
+let clockAlertWin;
+let clockAlertReady = false;
+let clockAlertSceneBounds = null;
 let settingsWin;
 let clockWin;
 let dialogueWin;
 let tray;
 let direction = 1;
+let visualDirection = 1;
 let verticalDirection = 1; // 1 = moving down, -1 = moving up (vertical roam mode)
 let currentPetTopPrecise = null; // sub-pixel pet-top tracker for vertical roaming
 let paused = false;
@@ -183,6 +232,7 @@ let idleChatterTimer = null;
 let chatInviteTimer = null;
 let reminderTimer = null;
 let displayRecoveryTimer = null;
+let petHoverProbeTimer = null;
 const reminderScheduler = new ReminderScheduler();
 let calendarEasterEggScheduler;
 let calendarEasterEggsDisabled = false;
@@ -385,6 +435,8 @@ const CHAT_INVITE_DURATION_MS = 9000;
 
 function scheduleChatInvite() {
   clearTimeout(chatInviteTimer);
+  chatInviteTimer = null;
+  if (!productProfile.features.petDialogue) return;
   const delay = CHAT_INVITE_MIN_MS + Math.random() * (CHAT_INVITE_MAX_MS - CHAT_INVITE_MIN_MS);
   chatInviteTimer = setTimeout(() => {
     maybeInviteToChat();
@@ -393,6 +445,7 @@ function scheduleChatInvite() {
 }
 
 function maybeInviteToChat() {
+  if (!productProfile.features.petDialogue) return;
   if (!win || win.isDestroyed()) return;
   if (dialogueWin && !dialogueWin.isDestroyed()) return; // already chatting
   if (isIdleSpeechPaused() || flingIntervalId) return;
@@ -420,6 +473,7 @@ function getActivityGateState() {
     systemPaused,
     agentMovementPaused: agentPaused,
     hoverPaused,
+    tasksActive: currentAgentSnapshot.activeCount > 0,
     allTasksWaiting,
   };
 }
@@ -485,9 +539,15 @@ function reportRuntimeError(scope, error) {
 }
 
 function syncLaunchAtLogin(enabled) {
-  app.setLoginItemSettings({ openAtLogin: enabled });
-  const actual = app.getLoginItemSettings().openAtLogin;
-  if (actual !== enabled) throw new Error('macOS 未能更新登录时自动启动设置');
+  const options = loginItemOptions(enabled, {
+    platform: process.platform,
+    execPath: process.execPath,
+    environment: process.env,
+  });
+  app.setLoginItemSettings(options);
+  const query = options.path ? { path: options.path } : undefined;
+  const actual = app.getLoginItemSettings(query).openAtLogin;
+  if (actual !== enabled) throw new Error(uiText('系统未能更新登录时自动启动设置', 'The system could not update the login-start setting'));
   runtimeWarnings.clear('startup');
 }
 
@@ -569,6 +629,27 @@ function setRoamWhenTasks(enabled) {
   }
 }
 
+function locatePet() {
+  if (!win || win.isDestroyed()) return;
+  const workArea = screen.getPrimaryDisplay()?.workArea;
+  if (!isSaneRect(workArea)) return;
+  if (flingIntervalId) {
+    clearInterval(flingIntervalId);
+    flingIntervalId = null;
+  }
+  const home = calculatePetHomePlacement(workArea, getPetMetrics());
+  applyProjectedPetPlacement(projectPetWindowPosition(
+    home.windowX,
+    home.windowY,
+    home.topOffset,
+    getPetMetrics(),
+    [workArea],
+  ));
+  paused = false;
+  win.showInactive();
+  syncHoverState();
+}
+
 function formatClockDuration(milliseconds) {
   const totalSeconds = Math.max(0, Math.ceil(milliseconds / 1000));
   const hours = Math.floor(totalSeconds / 3600);
@@ -646,6 +727,7 @@ function buildClockMenuItems() {
           () => clockService.startTimer({
             durationMinutes: minutes,
             label: minutes === 25 ? uiText('专注', 'Focus') : '',
+            source: 'quick',
           }),
         ),
       })),
@@ -658,19 +740,25 @@ function buildClockMenuItems() {
 function buildPetMenuTemplate() {
   const tasks = taskTracker ? taskTracker.getTasks() : [];
   return [
-    { label: uiText('任务状态', 'Task status'), enabled: false },
-    {
-      label: formatProviderTaskSummary(tasks, 'codex', 'Codex', config.integrations.codex, uiLocale()),
-      enabled: false,
-    },
-    {
-      label: formatProviderTaskSummary(tasks, 'claude-code', 'Claude', config.integrations.claudeCode, uiLocale()),
-      enabled: false,
-    },
-    { type: 'separator' },
+    ...(productProfile.features.taskStatusInContextMenu
+      ? [
+        { label: uiText('任务状态', 'Task status'), enabled: false },
+        {
+          label: formatProviderTaskSummary(tasks, 'codex', 'Codex', config.integrations.codex, uiLocale()),
+          enabled: false,
+        },
+        {
+          label: formatProviderTaskSummary(tasks, 'claude-code', 'Claude', config.integrations.claudeCode, uiLocale()),
+          enabled: false,
+        },
+        { type: 'separator' },
+      ]
+      : []),
     ...buildClockMenuItems(),
     { type: 'separator' },
-    { label: uiText('找水滴鱼聊天…', 'Chat with the pet…'), click: () => createDialogueWindow() },
+    ...(productProfile.features.petDialogue
+      ? [{ label: uiText('找水滴鱼聊天…', 'Chat with the pet…'), click: () => createDialogueWindow() }]
+      : []),
     { label: uiText('打开设置…', 'Open settings…'), click: () => createSettingsWindow() },
     {
       label: uiText('任务进行时游动', 'Move while tasks are running'),
@@ -725,6 +813,12 @@ function buildPetMenuTemplate() {
             ...config,
             startup: { ...config.startup, launchAtLogin: item.checked },
           });
+          if (settingsWin && !settingsWin.isDestroyed()) {
+            settingsWin.webContents.send('setting-changed', {
+              path: 'startup.launchAtLogin',
+              value: item.checked,
+            });
+          }
         } catch (error) {
           try { syncLaunchAtLogin(previous); } catch {}
           console.error(error.message);
@@ -732,6 +826,7 @@ function buildPetMenuTemplate() {
         rebuildTrayMenu();
       },
     },
+    { label: uiText('把鱼移到屏幕中间', 'Move pet to screen center'), click: () => locatePet() },
     { type: 'separator' },
     { label: uiText(`退出${appDisplayName}`, `Quit ${appDisplayName}`), click: () => requestQuit() },
   ];
@@ -743,8 +838,16 @@ function rebuildTrayMenu() {
 }
 
 function createTray() {
-  tray = new Tray(nativeImage.createEmpty());
-  tray.setTitle('🐟');
+  if (process.platform === 'win32') {
+    const iconPath = app.isPackaged
+      ? path.join(process.resourcesPath, 'windows', 'AppIcon.ico')
+      : path.join(__dirname, '..', 'resources', 'windows', 'AppIcon.ico');
+    tray = new Tray(iconPath);
+    tray.on('click', () => createSettingsWindow());
+  } else {
+    tray = new Tray(nativeImage.createEmpty());
+    tray.setTitle('🐟');
+  }
   tray.setToolTip(appDisplayName);
   rebuildTrayMenu();
 }
@@ -765,6 +868,20 @@ function createApplicationMenu() {
   ]));
 }
 
+function auxiliarySurfaceBackground(kind) {
+  if (nativeTheme.shouldUseDarkColors) return '#202624';
+  return kind === 'clock' ? '#eef3f1' : '#eef1ef';
+}
+
+function syncAuxiliaryWindowBackgrounds() {
+  if (settingsWin && !settingsWin.isDestroyed()) {
+    settingsWin.setBackgroundColor(auxiliarySurfaceBackground('settings'));
+  }
+  if (clockWin && !clockWin.isDestroyed()) {
+    clockWin.setBackgroundColor(auxiliarySurfaceBackground('clock'));
+  }
+}
+
 function createSettingsWindow() {
   if (settingsWin && !settingsWin.isDestroyed()) {
     settingsWin.show();
@@ -773,12 +890,12 @@ function createSettingsWindow() {
   }
 
   settingsWin = new BrowserWindow({
-    width: 920,
-    height: 720,
+    width: 820,
+    height: 600,
     minWidth: 720,
     minHeight: 560,
     title: uiText('水滴鱼设置', 'Blobfish Settings'),
-    backgroundColor: '#eef1ef',
+    backgroundColor: auxiliarySurfaceBackground('settings'),
     webPreferences: {
       preload: path.join(__dirname, 'settings-preload.js'),
       contextIsolation: true,
@@ -803,7 +920,7 @@ function createClockWindow() {
     minWidth: 420,
     minHeight: 560,
     title: uiText('闹钟与计时器', 'Alarms & Timers'),
-    backgroundColor: '#eef3f1',
+    backgroundColor: auxiliarySurfaceBackground('clock'),
     webPreferences: {
       preload: path.join(__dirname, 'clock-preload.js'),
       contextIsolation: true,
@@ -818,6 +935,7 @@ function createClockWindow() {
 // The chooser lives in its own small window rather than the click-through pet
 // window, so its buttons are always reliably clickable.
 function createDialogueWindow() {
+  if (!productProfile.features.petDialogue) return null;
   if (dialogueWin && !dialogueWin.isDestroyed()) {
     dialogueWin.show();
     dialogueWin.focus();
@@ -845,7 +963,10 @@ function createDialogueWindow() {
 }
 
 function assertDialogueSender(event) {
-  return dialogueWin && !dialogueWin.isDestroyed() && event.sender.id === dialogueWin.webContents.id;
+  return productProfile.features.petDialogue
+    && dialogueWin
+    && !dialogueWin.isDestroyed()
+    && event.sender.id === dialogueWin.webContents.id;
 }
 
 function revealExistingInstance() {
@@ -874,9 +995,57 @@ function assertPetSender(event) {
   }
 }
 
+function petSurfaceWindowForSender(event) {
+  if (win && !win.isDestroyed() && event.sender.id === win.webContents.id) return win;
+  if (
+    process.platform === 'win32'
+    && sceneWin
+    && !sceneWin.isDestroyed()
+    && event.sender.id === sceneWin.webContents.id
+  ) return sceneWin;
+  if (
+    process.platform === 'win32'
+    && clockAlertWin
+    && !clockAlertWin.isDestroyed()
+    && event.sender.id === clockAlertWin.webContents.id
+  ) return clockAlertWin;
+  return null;
+}
+
+function assertPetSceneSender(event) {
+  if (!petSurfaceWindowForSender(event)) {
+    throw new Error('Pet scene request came from an untrusted window');
+  }
+}
+
+function sendToScene(channel, payload) {
+  if (!sceneReady || !sceneWin || sceneWin.isDestroyed()) return;
+  sceneWin.webContents.send(channel, payload);
+}
+
+function sendToClockAlert(channel, payload) {
+  if (!clockAlertReady || !clockAlertWin || clockAlertWin.isDestroyed()) return;
+  clockAlertWin.webContents.send(channel, payload);
+}
+
+function sendToPetAndScene(channel, payload) {
+  if (win && !win.isDestroyed()) win.webContents.send(channel, payload);
+  sendToScene(channel, payload);
+}
+
+function broadcastVisualDirection(nextDirection) {
+  visualDirection = nextDirection < 0 ? -1 : 1;
+  sendToPetAndScene('direction', visualDirection);
+}
+
 function getSettingsPayload() {
   return {
     appVersion,
+    platform: process.platform,
+    productProfile: {
+      id: productProfile.id,
+      features: { ...productProfile.features },
+    },
     config: JSON.parse(JSON.stringify(config)),
     characters: listCharacterPacks(),
     languages: listLanguagePacks(),
@@ -897,7 +1066,13 @@ function getClockWindowPayload(state = clockService?.getState()) {
 }
 
 function getClockSummaryPayload(state = clockService?.getState(), nowMs = Date.now()) {
-  if (!state) return { timer: null, nextAlarm: null, alerts: [], hasEnabledAlarm: false };
+  if (!state) return {
+    timer: null,
+    nextAlarm: null,
+    alerts: [],
+    hasEnabledAlarm: false,
+    showClockAccessory: false,
+  };
   let nextAlarm = null;
   for (const alarm of state.alarms) {
     const occurrence = getNextAlarmOccurrence(alarm, nowMs, config.schedule.workdays);
@@ -919,15 +1094,12 @@ function getClockSummaryPayload(state = clockService?.getState(), nowMs = Date.n
     // its source alarm has already disabled itself.
     hasEnabledAlarm: state.alarms.some((alarm) => alarm.enabled)
       || state.alerts.some((alert) => alert.sourceType === 'alarm'),
+    showClockAccessory: shouldShowClockAccessory(state, nowMs),
   };
 }
 
-function hasVisibleAlarmProp(state) {
-  return Boolean(state)
-    && (
-      state.alarms.some((alarm) => alarm.enabled)
-      || state.alerts.some((alert) => alert.sourceType === 'alarm')
-    );
+function hasVisibleAlarmProp(state, nowMs = Date.now()) {
+  return Boolean(state) && shouldShowClockAccessory(state, nowMs);
 }
 
 function clockMenuSignature(state) {
@@ -947,9 +1119,11 @@ function broadcastClockState(state) {
   if (clockWin && !clockWin.isDestroyed()) {
     clockWin.webContents.send('clock-state', getClockWindowPayload(state));
   }
-  if (win && !win.isDestroyed()) {
-    win.webContents.send('clock-state', getClockSummaryPayload(state));
-  }
+  syncSceneOverlay(false, state);
+  const summary = getClockSummaryPayload(state);
+  sendToPetAndScene('clock-state', summary);
+  sendToClockAlert('clock-state', summary);
+  syncClockAlertWindowVisibility(state);
   const signature = clockMenuSignature(state);
   if (signature !== broadcastClockState.lastMenuSignature) {
     broadcastClockState.lastMenuSignature = signature;
@@ -1016,6 +1190,9 @@ function playClockAlertSound(alerts) {
 
 function handleClockDue(alerts) {
   playClockAlertSound(alerts);
+  if (alerts.some((alert) => alert.sourceType === 'timer')) {
+    emitPetEffect({ type: 'clock-completed' });
+  }
   const first = alerts[0];
   const context = {
     label: first?.label || undefined,
@@ -1070,14 +1247,18 @@ async function checkForAppUpdate() {
   if (!app.isPackaged) {
     return { state: 'development', currentVersion: appVersion, message: '开发模式不检查安装包更新。' };
   }
-  if (!isMacOS || !['arm64', 'x64'].includes(process.arch)) {
-    return { state: 'unsupported', currentVersion: appVersion, message: '当前版本暂时只支持 macOS 自动安装更新。' };
+  const supportedMac = isMacOS && ['arm64', 'x64'].includes(process.arch);
+  const supportedWindows = isWindows && process.arch === 'x64';
+  if (!supportedMac && !supportedWindows) {
+    return { state: 'unsupported', currentVersion: appVersion, message: '当前系统或芯片架构暂不支持应用内更新。' };
   }
 
   try {
+    const manifestUrl = supportedWindows ? WINDOWS_MANIFEST_URL : LATEST_MANIFEST_URL;
+    const userAgent = supportedWindows ? windowsGithubUserAgent : githubUserAgent;
     const manifestResult = await withUpdateTimeout('检查 GitHub 更新', 15 * 1000, async (signal) => {
-      const response = await net.fetch(LATEST_MANIFEST_URL, {
-        headers: { 'User-Agent': githubUserAgent },
+      const response = await net.fetch(manifestUrl, {
+        headers: { 'User-Agent': userAgent },
         signal,
       });
       return {
@@ -1087,7 +1268,8 @@ async function checkForAppUpdate() {
       };
     });
     if (manifestResult.ok) {
-      return selectManifestUpdate(manifestResult.manifest, {
+      const selectManifest = supportedWindows ? selectWindowsManifestUpdate : selectManifestUpdate;
+      return selectManifest(manifestResult.manifest, {
         currentVersion: appVersion,
         architecture: process.arch,
       });
@@ -1101,7 +1283,7 @@ async function checkForAppUpdate() {
         headers: {
           Accept: 'application/vnd.github+json',
           'X-GitHub-Api-Version': '2022-11-28',
-          'User-Agent': githubUserAgent,
+          'User-Agent': userAgent,
         },
         signal,
       });
@@ -1119,7 +1301,8 @@ async function checkForAppUpdate() {
       };
     }
     if (!releaseResult.ok) throw new Error(`GitHub 返回了 ${releaseResult.status}`);
-    return selectReleaseUpdate(releaseResult.release, {
+    const selectRelease = supportedWindows ? selectWindowsReleaseUpdate : selectReleaseUpdate;
+    return selectRelease(releaseResult.release, {
       currentVersion: appVersion,
       architecture: process.arch,
     });
@@ -1193,6 +1376,56 @@ async function installGithubUpdate() {
   }
   if (!app.isPackaged) throw new Error('开发模式不能安装更新');
 
+  if (isWindows) {
+    const updateRoot = path.join(app.getPath('userData'), 'updates');
+    try {
+      updateInstallInProgress = true;
+      fs.mkdirSync(updateRoot, { recursive: true, mode: 0o700 });
+      const cleanup = cleanupStaleUpdateStaging(updateRoot);
+      if (cleanup.failed.length > 0) {
+        console.warn(`Could not clean ${cleanup.failed.length} stale Windows update staging director${cleanup.failed.length === 1 ? 'y' : 'ies'}`);
+      }
+      sendAppUpdateProgress({ state: 'preparing', version: update.version });
+      sendAppUpdateProgress({
+        state: 'downloading',
+        version: update.version,
+        received: 0,
+        total: update.asset.size,
+      });
+      const download = await withUpdateTimeout('下载 Windows 更新包', 10 * 60 * 1000, (signal) => (
+        downloadWindowsInstaller(update, {
+          updateRoot,
+          fetch: net.fetch,
+          signal,
+          onProgress: ({ received, total }) => sendAppUpdateProgress({
+            state: 'downloading',
+            version: update.version,
+            received,
+            total,
+          }),
+        })
+      ));
+      sendAppUpdateProgress({ state: 'installing', version: update.version });
+      await launchWindowsInstaller(download, {
+        updateRoot,
+        platform: process.platform,
+      });
+    } catch (error) {
+      updateInstallInProgress = false;
+      throw error;
+    }
+
+    setTimeout(() => {
+      allowImmediateQuit = true;
+      app.quit();
+    }, 500);
+    return {
+      state: 'installing',
+      version: update.version,
+      installLocation: 'current-user',
+    };
+  }
+
   const currentAppPath = getInstalledAppBundle(process.execPath);
   const installPlan = resolveMacUpdateInstallTarget({
     currentAppPath,
@@ -1259,9 +1492,35 @@ function getIntegrationResourcesRoot() {
   return path.join(__dirname, '..', 'integrations');
 }
 
+function getAgentSocketPath() {
+  return path.join(app.getPath('userData'), 'agent-events.sock');
+}
+
 function getAgentEventSenderPath() {
+  if (process.platform === 'win32') {
+    if (app.isPackaged) return path.join(process.resourcesPath, 'native', 'windows-agent-event-sender.ps1');
+    return path.join(__dirname, '..', 'scripts', 'windows-agent-event-sender.ps1');
+  }
   if (app.isPackaged) return path.join(process.resourcesPath, 'native', 'blobfish-agent-event-sender');
   return path.join(__dirname, '..', 'native', 'build', process.arch, 'blobfish-agent-event-sender');
+}
+
+function getAgentSenderInvocation(args) {
+  const senderPath = getAgentEventSenderPath();
+  if (process.platform !== 'win32') return { command: senderPath, args };
+  return {
+    command: 'powershell.exe',
+    args: [
+      '-NoLogo',
+      '-NoProfile',
+      '-NonInteractive',
+      '-ExecutionPolicy',
+      'Bypass',
+      '-File',
+      senderPath,
+      ...args,
+    ],
+  };
 }
 
 function applyConfig(nextConfig) {
@@ -1301,7 +1560,7 @@ function applyConfig(nextConfig) {
   if (characterChanged) loadConfiguredCharacter(config.pet.characterPackId);
   if (languageChanged) {
     loadConfiguredLanguage(config.language.packId);
-    dialoguePack = loadDialoguePackSafe(DIALOGUES_ROOT, config.language.packId);
+    dialoguePack = loadDialoguePackForLanguage(config.language.packId);
   }
   if (calendarService) calendarService.setEnabled(config.integrations.calendar);
   if (taskTracker) {
@@ -1344,8 +1603,10 @@ function applyConfig(nextConfig) {
         metrics,
       ));
     }
-    if (characterChanged) win.webContents.send('character-pack', getCharacterPayload());
-    win.webContents.send('pet-config', getPetConfigPayload());
+    if (characterChanged) sendToPetAndScene('character-pack', getCharacterPayload());
+    sendToPetAndScene('pet-config', getPetConfigPayload());
+    sendToClockAlert('pet-config', getPetConfigPayload());
+    syncSceneOverlay(true);
     syncHoverState();
   }
   scheduleIdleChatter();
@@ -1400,20 +1661,18 @@ function showPetContextMenu(event) {
   });
 }
 
-// Hard backstop: no real screen coordinate is ever remotely close to this,
-// so anything beyond it can only be a bad computation upstream.
-const MAX_COORD = 20000;
-
-// Every window move ultimately funnels through here so a bad (non-finite,
-// fractional, or absurdly large) coordinate can never reach the native
-// setPosition binding and crash the main process.
+// Every window move ultimately funnels through here. Coordinates first come
+// from Electron's actual display work areas, so a fixed absolute limit would
+// incorrectly reject valid large Windows virtual desktops.
 function safeSetPosition(x, y) {
   if (!win || !Number.isFinite(x) || !Number.isFinite(y)) return;
-  if (Math.abs(x) > MAX_COORD || Math.abs(y) > MAX_COORD) return;
   // Math.round(-0.5) is -0 in JS, and Electron's native setPosition binding
   // rejects negative zero outright ("conversion failure") - `|| 0` folds it
   // back to plain 0 without touching any other value.
-  win.setPosition(roundWindowCoordinate(x), roundWindowCoordinate(y));
+  const windowX = roundWindowCoordinate(x);
+  const windowY = roundWindowCoordinate(y);
+  if (!Number.isSafeInteger(windowX) || !Number.isSafeInteger(windowY)) return;
+  win.setPosition(windowX, windowY);
 }
 
 function getCharacterDiy(packId) {
@@ -1435,6 +1694,9 @@ function getPetConfigPayload() {
     customization: getCharacterDiy(config.pet.characterPackId),
     accessories: getCharacterAccessories(config.pet.characterPackId),
     performancePanelEnabled: config.performance.panelEnabled,
+    performancePanelSide: config.performance.panelSide,
+    performancePanelVerticalPosition: config.performance.panelVerticalPosition,
+    performancePanelDistance: config.performance.panelDistance,
     ...getPetLayoutPayload(),
   };
 }
@@ -1446,9 +1708,10 @@ function isWindowVisible(window) {
 function getMemoryGuardBlockers() {
   const clockState = clockService?.getState();
   return {
+    tasksActive: currentAgentSnapshot.activeCount > 0,
     settingsOpen: isWindowVisible(settingsWin),
     clockOpen: isWindowVisible(clockWin),
-    dialogueOpen: isWindowVisible(dialogueWin),
+    dialogueOpen: productProfile.features.petDialogue && isWindowVisible(dialogueWin),
     alarmRinging: Boolean(clockState?.alerts?.some((alert) => alert.state === 'ringing')),
     updateInstalling: updateInstallInProgress,
   };
@@ -1484,8 +1747,8 @@ function samplePerformance() {
     });
     previousCpuTimes = result.cpuTimes;
     latestPerformanceSample = result.sample;
-    if (config.performance.panelEnabled && win && !win.isDestroyed()) {
-      win.webContents.send('performance-sample', latestPerformanceSample);
+    if (config.performance.panelEnabled) {
+      sendToPetAndScene('performance-sample', latestPerformanceSample);
     }
     const decision = memoryGuard.evaluate(latestPerformanceSample, {
       enabled: config.performance.autoQuitEnabled,
@@ -1512,7 +1775,7 @@ function syncPerformanceMonitoring() {
     previousCpuTimes = null;
     latestPerformanceSample = null;
     memoryGuard.resetPressure();
-    if (win && !win.isDestroyed()) win.webContents.send('performance-sample', null);
+    sendToPetAndScene('performance-sample', null);
     return;
   }
   samplePerformance();
@@ -1555,10 +1818,22 @@ function syncPetLayout(force = false) {
 // the exact same elementFromPoint hit-test it already uses for real mouse
 // movement, instead of a second, separately-maintained approximation here.
 function syncHoverState() {
-  if (!win) return;
+  if (!win || win.isDestroyed()) return;
   const cursor = screen.getCursorScreenPoint();
   const [wx, wy] = win.getPosition();
   win.webContents.send('check-hover', cursor.x - wx, cursor.y - wy);
+}
+
+function startPetHoverProbe() {
+  clearInterval(petHoverProbeTimer);
+  petHoverProbeTimer = null;
+  if (process.platform !== 'win32' || !win || win.isDestroyed()) return;
+  // `forward: true` is not a dependable Win32 hover source for an ignored
+  // window. Probe the real cursor from the main process so a stationary pet
+  // can always become clickable when the pointer enters it.
+  syncHoverState();
+  petHoverProbeTimer = setInterval(syncHoverState, 80);
+  petHoverProbeTimer.unref?.();
 }
 
 let lastAutomaticHoverSyncAt = 0;
@@ -1571,14 +1846,14 @@ function syncAutomaticHoverState(now = Date.now()) {
 function isSaneRect(rect) {
   return (
     rect &&
-    Number.isFinite(rect.x) &&
-    Number.isFinite(rect.y) &&
-    Number.isFinite(rect.width) &&
-    Number.isFinite(rect.height) &&
+    Number.isSafeInteger(rect.x) &&
+    Number.isSafeInteger(rect.y) &&
+    Number.isSafeInteger(rect.width) &&
+    Number.isSafeInteger(rect.height) &&
     rect.width > 0 &&
     rect.height > 0 &&
-    Math.abs(rect.x) <= MAX_COORD &&
-    Math.abs(rect.y) <= MAX_COORD
+    Number.isSafeInteger(rect.x + rect.width) &&
+    Number.isSafeInteger(rect.y + rect.height)
   );
 }
 
@@ -1590,6 +1865,111 @@ function getAvailableWorkAreas() {
 
   const primary = screen.getPrimaryDisplay()?.workArea;
   return isSaneRect(primary) ? [primary] : [];
+}
+
+function getPetCharacterViewport() {
+  if (!win || win.isDestroyed()) return null;
+  const [windowX, windowY] = win.getPosition();
+  const metrics = getPetMetrics();
+  const topOffset = Number.isFinite(petTopOffset) ? petTopOffset : metrics.topMargin;
+  return {
+    x: windowX + metrics.offsetX,
+    y: windowY + topOffset,
+    width: metrics.width,
+    height: metrics.height,
+  };
+}
+
+function getPetSceneAnchor(characterViewport = getPetCharacterViewport()) {
+  if (!characterViewport) return null;
+  const visualTopOverflow = getPetMetrics().visualTopOverflow;
+  return {
+    x: characterViewport.x,
+    y: characterViewport.y - visualTopOverflow,
+    width: characterViewport.width,
+    height: characterViewport.height + visualTopOverflow,
+  };
+}
+
+function getCharacterViewBox() {
+  const cacheKey = characterPack.manifest.id;
+  if (getCharacterViewBox.cacheKey !== cacheKey) {
+    const parsed = parseSvgViewBox(characterPack.svg);
+    getCharacterViewBox.cacheKey = cacheKey;
+    getCharacterViewBox.value = parsed;
+  }
+  return getCharacterViewBox.value;
+}
+
+function getClockPropScreenRect(characterViewport, workAreas) {
+  const spec = normalizeAccessories(getCharacterAccessories(config.pet.characterPackId));
+  const accessoryId = spec.equipped.clock || 'alarm-clock';
+  const accessory = accessoryCatalog.find((item) => item.id === accessoryId && item.slot === 'clock');
+  const slot = characterPack.manifest.accessories?.slots?.clock;
+  if (!accessory || !slot || !Number.isFinite(slot.scale) || slot.scale <= 0) return null;
+  const desired = calculateClockPropRect({
+    characterBounds: characterViewport,
+    viewBox: getCharacterViewBox(),
+    slotScale: slot.scale,
+    tuning: getTuning(spec, accessoryId),
+    direction: visualDirection,
+  });
+  return clampRectToContainer(desired, selectWorkArea(characterViewport, workAreas), 8);
+}
+
+function sameNativeBounds(left, right) {
+  return Boolean(left && right)
+    && left.x === right.x
+    && left.y === right.y
+    && left.width === right.width
+    && left.height === right.height;
+}
+
+function syncSceneOverlay(force = false, clockState = clockService?.getState()) {
+  if (process.platform !== 'win32' || !sceneWin || sceneWin.isDestroyed()) return;
+  const characterViewport = getPetCharacterViewport();
+  const anchor = getPetSceneAnchor(characterViewport);
+  const workAreas = getAvailableWorkAreas();
+  if (!anchor || workAreas.length === 0) return;
+
+  try {
+    const clockProp = getClockPropScreenRect(characterViewport, workAreas);
+    // Retain the tuned prop region for the short exit animation too. This is
+    // scene-only geometry and never enlarges the draggable/colliding pet
+    // window.
+    const layoutAnchor = clockProp ? unionRects(anchor, clockProp) : anchor;
+    const calculated = calculateSceneFrame(layoutAnchor, workAreas, {
+      previousFrame: force ? undefined : sceneWindowFrame,
+    });
+    const frame = {
+      x: roundWindowCoordinate(calculated.x),
+      y: roundWindowCoordinate(calculated.y),
+      width: Math.max(1, roundWindowCoordinate(calculated.width)),
+      height: Math.max(1, roundWindowCoordinate(calculated.height)),
+    };
+    if (!sameNativeBounds(frame, sceneWindowFrame)) {
+      sceneWin.setBounds(frame);
+      sceneWindowFrame = frame;
+    }
+    sendToScene('scene-layout', {
+      canvas: { x: 0, y: 0, width: frame.width, height: frame.height },
+      characterBounds: {
+        x: anchor.x - frame.x,
+        y: anchor.y - frame.y,
+        width: anchor.width,
+        height: anchor.height,
+      },
+      clockPropBounds: clockProp ? {
+        x: clockProp.x - frame.x,
+        y: clockProp.y - frame.y,
+        width: clockProp.width,
+        height: clockProp.height,
+      } : null,
+    });
+    syncClockAlertWindowVisibility(clockState);
+  } catch (error) {
+    console.error(`Could not update pet scene overlay: ${error.message}`);
+  }
 }
 
 function projectPetWindowPosition(
@@ -1615,6 +1995,7 @@ function applyProjectedPetPlacement(placement) {
   currentY = roundWindowCoordinate(placement.windowY);
   safeSetPosition(placement.windowX, placement.windowY);
   syncPetLayout();
+  syncSceneOverlay();
   return true;
 }
 
@@ -1711,8 +2092,10 @@ function setupDisplayMonitors() {
 function stopPetMotionTimers() {
   clearTimeout(movementIntervalId);
   clearInterval(flingIntervalId);
+  clearInterval(petHoverProbeTimer);
   movementIntervalId = null;
   flingIntervalId = null;
+  petHoverProbeTimer = null;
 }
 
 function scheduleMovementTick(delayMs = TICK_MS) {
@@ -1778,7 +2161,7 @@ function runMovementTick() {
     const intendedPetLeft = newX + petMetrics.offsetX;
     if (Math.abs(placement.petLeft - intendedPetLeft) > 1e-6) {
       direction *= -1;
-      win.webContents.send('direction', direction);
+      if (config.pet.flipOnBounce) broadcastVisualDirection(direction);
     }
 
     applyProjectedPetPlacement(placement);
@@ -1788,11 +2171,206 @@ function runMovementTick() {
   }
 }
 
+function createSceneWindow() {
+  if (process.platform !== 'win32') return null;
+  if (sceneWin && !sceneWin.isDestroyed()) return sceneWin;
+  const workArea = screen.getPrimaryDisplay().workArea;
+  sceneReady = false;
+  sceneWindowFrame = null;
+  sceneWin = new BrowserWindow({
+    width: Math.min(800, workArea.width),
+    height: Math.min(600, workArea.height),
+    x: workArea.x,
+    y: workArea.y,
+    show: false,
+    frame: false,
+    transparent: true,
+    backgroundColor: '#00000000',
+    alwaysOnTop: true,
+    resizable: false,
+    minimizable: false,
+    movable: false,
+    skipTaskbar: true,
+    hasShadow: false,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      sandbox: true,
+    },
+  });
+  const overlayWindow = sceneWin;
+  overlayWindow.setAlwaysOnTop(true, 'screen-saver');
+  overlayWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  overlayWindow.setIgnoreMouseEvents(true);
+  overlayWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  overlayWindow.webContents.on('did-start-loading', () => {
+    if (sceneWin === overlayWindow) sceneReady = false;
+  });
+  overlayWindow.webContents.on('console-message', (_event, _level, message) => {
+    console.log('[scene-renderer]', message);
+  });
+  overlayWindow.webContents.on('did-finish-load', () => {
+    if (sceneWin !== overlayWindow || overlayWindow.isDestroyed()) return;
+    sceneReady = true;
+    syncSceneOverlay(true);
+    sendToScene('pet-config', getPetConfigPayload());
+    sendToScene('direction', visualDirection);
+    sendToScene('task-status', getVisibleTaskStatus());
+    sendToScene('clock-state', getClockSummaryPayload());
+    sendToScene(
+      'performance-sample',
+      config.performance.panelEnabled ? latestPerformanceSample : null,
+    );
+    const speechRemaining = activeSceneSpeech?.expiresAt - Date.now();
+    if (speechRemaining > 0) {
+      sendToScene('speech', {
+        ...activeSceneSpeech.message,
+        durationMs: speechRemaining,
+      });
+    }
+    overlayWindow.showInactive();
+    syncHoverState();
+  });
+  overlayWindow.on('closed', () => {
+    if (sceneWin !== overlayWindow) return;
+    sceneWin = null;
+    sceneReady = false;
+    sceneWindowFrame = null;
+    clockAlertSceneBounds = null;
+    syncClockAlertWindowVisibility();
+  });
+  overlayWindow.loadFile(path.join(__dirname, 'index.html'), { query: { surface: 'scene' } });
+  return overlayWindow;
+}
+
+function hasRingingClockAlert(state = clockService?.getState()) {
+  return Boolean(state?.alerts?.some((alert) => alert.state === 'ringing'));
+}
+
+function isValidSceneAlertBounds(bounds, sceneBounds) {
+  return Boolean(bounds && sceneBounds)
+    && Number.isSafeInteger(bounds.x)
+    && Number.isSafeInteger(bounds.y)
+    && Number.isSafeInteger(bounds.width)
+    && Number.isSafeInteger(bounds.height)
+    && bounds.width > 0
+    && bounds.height > 0
+    && bounds.width <= 420
+    && bounds.height <= 220
+    && bounds.x >= 0
+    && bounds.y >= 0
+    && bounds.x + bounds.width <= sceneBounds.width
+    && bounds.y + bounds.height <= sceneBounds.height;
+}
+
+function syncClockAlertWindowVisibility(state = clockService?.getState()) {
+  if (process.platform !== 'win32' || !clockAlertWin || clockAlertWin.isDestroyed()) return;
+  const shouldShow = clockAlertReady
+    && hasRingingClockAlert(state)
+    && clockAlertSceneBounds
+    && sceneWin
+    && !sceneWin.isDestroyed();
+  if (!shouldShow) {
+    if (clockAlertWin.isVisible()) clockAlertWin.hide();
+    return;
+  }
+
+  const sceneBounds = sceneWin.getBounds();
+  if (!isValidSceneAlertBounds(clockAlertSceneBounds, sceneBounds)) {
+    clockAlertSceneBounds = null;
+    if (clockAlertWin.isVisible()) clockAlertWin.hide();
+    return;
+  }
+  const bounds = {
+    x: sceneBounds.x + clockAlertSceneBounds.x,
+    y: sceneBounds.y + clockAlertSceneBounds.y,
+    width: clockAlertSceneBounds.width,
+    height: clockAlertSceneBounds.height,
+  };
+  if (!sameNativeBounds(bounds, clockAlertWin.getBounds())) clockAlertWin.setBounds(bounds);
+  if (!clockAlertWin.isVisible()) clockAlertWin.showInactive();
+}
+
+function updateClockAlertSceneBounds(bounds) {
+  if (!bounds) {
+    clockAlertSceneBounds = null;
+    syncClockAlertWindowVisibility();
+    return;
+  }
+  const sceneBounds = sceneWin && !sceneWin.isDestroyed() ? sceneWin.getBounds() : null;
+  clockAlertSceneBounds = isValidSceneAlertBounds(bounds, sceneBounds)
+    ? { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height }
+    : null;
+  syncClockAlertWindowVisibility();
+}
+
+function createClockAlertWindow() {
+  if (process.platform !== 'win32') return null;
+  if (clockAlertWin && !clockAlertWin.isDestroyed()) return clockAlertWin;
+  const workArea = screen.getPrimaryDisplay().workArea;
+  clockAlertReady = false;
+  clockAlertSceneBounds = null;
+  clockAlertWin = new BrowserWindow({
+    width: Math.min(304, workArea.width),
+    height: Math.min(110, workArea.height),
+    x: workArea.x,
+    y: workArea.y,
+    show: false,
+    frame: false,
+    transparent: true,
+    backgroundColor: '#00000000',
+    alwaysOnTop: true,
+    resizable: false,
+    minimizable: false,
+    movable: false,
+    skipTaskbar: true,
+    hasShadow: false,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      sandbox: true,
+    },
+  });
+  const alertWindow = clockAlertWin;
+  alertWindow.setAlwaysOnTop(true, 'screen-saver');
+  alertWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  alertWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  alertWindow.webContents.on('did-start-loading', () => {
+    if (clockAlertWin !== alertWindow) return;
+    clockAlertReady = false;
+    alertWindow.hide();
+  });
+  alertWindow.webContents.on('console-message', (_event, _level, message) => {
+    console.log('[clock-alert-renderer]', message);
+  });
+  alertWindow.webContents.on('did-finish-load', () => {
+    if (clockAlertWin !== alertWindow || alertWindow.isDestroyed()) return;
+    clockAlertReady = true;
+    sendToClockAlert('pet-config', getPetConfigPayload());
+    sendToClockAlert('clock-state', getClockSummaryPayload());
+    syncClockAlertWindowVisibility();
+  });
+  alertWindow.on('close', (event) => {
+    if (allowImmediateQuit) return;
+    event.preventDefault();
+    syncClockAlertWindowVisibility();
+  });
+  alertWindow.on('closed', () => {
+    if (clockAlertWin !== alertWindow) return;
+    clockAlertWin = null;
+    clockAlertReady = false;
+    clockAlertSceneBounds = null;
+  });
+  alertWindow.loadFile(path.join(__dirname, 'index.html'), { query: { surface: 'alert' } });
+  return alertWindow;
+}
+
 function createWindow() {
-  const { x: dispX, y: dispY, width: dispWidth, height: dispHeight } = screen.getPrimaryDisplay().workArea;
-  currentX = Math.floor(dispX + dispWidth / 2);
-  currentY = Math.round(dispY + dispHeight - WINDOW_HEIGHT);
-  petTopOffset = getPetMetrics().topMargin;
+  const primaryWorkArea = screen.getPrimaryDisplay().workArea;
+  const home = calculatePetHomePlacement(primaryWorkArea, getPetMetrics());
+  currentX = roundWindowCoordinate(home.windowX);
+  currentY = roundWindowCoordinate(home.windowY);
+  petTopOffset = home.topOffset;
 
   win = new BrowserWindow({
     width: WINDOW_WIDTH,
@@ -1830,21 +2408,40 @@ function createWindow() {
   win.webContents.on('console-message', (_event, _level, message) => {
     console.log('[renderer]', message);
   });
-  win.loadFile(path.join(__dirname, 'index.html'));
+  const petPage = path.join(__dirname, 'index.html');
+  if (process.platform === 'win32') {
+    win.loadFile(petPage, { query: { surface: 'pet' } });
+  } else {
+    win.loadFile(petPage);
+  }
 
   speechQueue = new SpeechQueue((message) => {
-    if (win && !win.isDestroyed()) win.webContents.send('speech', message);
+    activeSceneSpeech = {
+      message: { ...message },
+      expiresAt: Date.now() + message.durationMs,
+    };
+    sendToPetAndScene('speech', message);
   });
 
   ipcMain.on('pause', (_event, value) => {
     paused = value;
   });
 
-  ipcMain.on('set-ignore-mouse', (_event, ignore) => {
-    win.setIgnoreMouseEvents(ignore, { forward: true });
+  ipcMain.on('set-ignore-mouse', (event, ignore) => {
+    // The scene is intentionally always click-through and the alert window is
+    // intentionally interactive. Only the compact pet renderer may switch
+    // its own hit testing in response to hover.
+    if (petSurfaceWindowForSender(event) !== win) return;
+    win.setIgnoreMouseEvents(Boolean(ignore), { forward: true });
   });
 
-  ipcMain.on('hover-pause', (_event, value) => {
+  ipcMain.on('scene-alert-bounds', (event, bounds) => {
+    if (petSurfaceWindowForSender(event) !== sceneWin) return;
+    updateClockAlertSceneBounds(bounds);
+  });
+
+  ipcMain.on('hover-pause', (event, value) => {
+    if (petSurfaceWindowForSender(event) !== win) return;
     hoverPaused = Boolean(value);
   });
 
@@ -1890,36 +2487,38 @@ function createWindow() {
   });
 
   ipcMain.on('pet-context-menu', showPetContextMenu);
-  ipcMain.on('pet-open-chat', () => createDialogueWindow());
   ipcMain.on('pet-visual-bounds', (event, payload) => {
     assertPetSender(event);
     applyReportedPetVisualBounds(payload);
   });
-  ipcMain.handle('dialogue:get', (event) => (assertDialogueSender(event) ? dialoguePack : null));
-  ipcMain.handle('dialogue:character', (event) => {
-    if (!assertDialogueSender(event)) return null;
-    return {
-      manifest: characterPack.manifest,
-      uiLocale: uiLocale(),
-      svg: characterPack.svg,
-      accessories: accessoryCatalog,
-      worn: getCharacterAccessories(config.pet.characterPackId),
-      customization: getCharacterDiy(config.pet.characterPackId),
-    };
-  });
-  ipcMain.on('dialogue:react', (event, reaction) => {
-    if (!assertDialogueSender(event)) return;
-    if (!reaction || typeof reaction !== 'object') return;
-    const text = typeof reaction.reply === 'string' ? reaction.reply.slice(0, 200) : '';
-    const face = typeof reaction.face === 'string' ? reaction.face : null;
-    if (!win || win.isDestroyed()) return;
-    // Reuse the pet's own bubble + expression so the reaction shows on the
-    // desktop, not in the chat window.
-    win.webContents.send('dialogue-reaction', { text, face, durationMs: 3200 });
-  });
-  ipcMain.on('dialogue:close', (event) => {
-    if (assertDialogueSender(event)) dialogueWin.close();
-  });
+  if (productProfile.features.petDialogue) {
+    ipcMain.on('pet-open-chat', () => createDialogueWindow());
+    ipcMain.handle('dialogue:get', (event) => (assertDialogueSender(event) ? dialoguePack : null));
+    ipcMain.handle('dialogue:character', (event) => {
+      if (!assertDialogueSender(event)) return null;
+      return {
+        manifest: characterPack.manifest,
+        uiLocale: uiLocale(),
+        svg: characterPack.svg,
+        accessories: accessoryCatalog,
+        worn: getCharacterAccessories(config.pet.characterPackId),
+        customization: getCharacterDiy(config.pet.characterPackId),
+      };
+    });
+    ipcMain.on('dialogue:react', (event, reaction) => {
+      if (!assertDialogueSender(event)) return;
+      if (!reaction || typeof reaction !== 'object') return;
+      const text = typeof reaction.reply === 'string' ? reaction.reply.slice(0, 200) : '';
+      const face = typeof reaction.face === 'string' ? reaction.face : null;
+      if (!win || win.isDestroyed()) return;
+      // Reuse the pet's own bubble + expression so the reaction shows on the
+      // desktop, not in the chat window.
+      win.webContents.send('dialogue-reaction', { text, face, durationMs: 3200 });
+    });
+    ipcMain.on('dialogue:close', (event) => {
+      if (assertDialogueSender(event)) dialogueWin.close();
+    });
+  }
 
   ipcMain.on('drag-start', () => {
     paused = true;
@@ -1972,6 +2571,7 @@ function createWindow() {
   scheduleMovementTick();
 
   win.webContents.once('did-finish-load', () => {
+    startPetHoverProbe();
     runtimeErrorNotifier.setReady();
     maybeSpeakStartupGreeting();
     scheduleReminders();
@@ -2026,7 +2626,10 @@ function startFling(vx, vy) {
     const newDirection = flingVX >= 0 ? 1 : -1;
     if (newDirection !== direction) {
       direction = newDirection;
-      win.webContents.send('direction', direction);
+      if (config.pet.flipOnBounce) {
+        broadcastVisualDirection(direction);
+        syncSceneOverlay();
+      }
     }
 
     if (bounced) {
@@ -2130,7 +2733,7 @@ function scheduleIdleChatter() {
 }
 
 function pollBattery() {
-  readMacBattery()
+  readBattery({ platform: process.platform, execFile })
     .then((sample) => {
       batteryReadErrorLogged = false;
       batteryTracker.update(sample);
@@ -2214,9 +2817,30 @@ function setupSystemMonitors() {
   powerMonitor.on('resume', speakAfterWake);
 }
 
-function getCalendarHelperPath() {
-  if (app.isPackaged) return path.join(process.resourcesPath, 'native', 'blobfish-calendar-helper');
-  return path.join(__dirname, '..', 'native', 'build', process.arch, 'blobfish-calendar-helper');
+function getCalendarHelperInvocation() {
+  if (process.platform === 'win32') {
+    const scriptPath = app.isPackaged
+      ? path.join(process.resourcesPath, 'platform', 'windows-calendar-helper.ps1')
+      : path.join(__dirname, '..', 'scripts', 'windows-calendar-helper.ps1');
+    return {
+      helperPath: 'powershell.exe',
+      helperArgs: [
+        '-NoLogo',
+        '-NoProfile',
+        '-NonInteractive',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-File',
+        scriptPath,
+      ],
+    };
+  }
+  return {
+    helperPath: app.isPackaged
+      ? path.join(process.resourcesPath, 'native', 'blobfish-calendar-helper')
+      : path.join(__dirname, '..', 'native', 'build', process.arch, 'blobfish-calendar-helper'),
+    helperArgs: [],
+  };
 }
 
 function handleCalendarEvent(calendarEvent) {
@@ -2240,12 +2864,14 @@ function handleCalendarEvent(calendarEvent) {
 }
 
 function setupCalendarService() {
+  const helper = getCalendarHelperInvocation();
   calendarService = new CalendarService({
-    helperPath: getCalendarHelperPath(),
+    helperPath: helper.helperPath,
+    helperArgs: helper.helperArgs,
     onEvent: handleCalendarEvent,
     onStatus: (status, error) => {
       calendarStatus = status;
-      if (error) reportRuntimeError('Calendar integration', error);
+      if (error && status !== 'unavailable') reportRuntimeError('Calendar integration', error);
       if (settingsWin && !settingsWin.isDestroyed()) {
         settingsWin.webContents.send('integration-status', { calendar: status, agentBridge: agentBridgeStatus });
       }
@@ -2307,11 +2933,11 @@ function playTaskNotificationSound() {
 }
 
 function emitTaskStatus(status = getVisibleTaskStatus()) {
-  if (win && !win.isDestroyed()) win.webContents.send('task-status', status);
+  sendToPetAndScene('task-status', status);
 }
 
 function emitPetEffect(effect) {
-  if (win && !win.isDestroyed()) win.webContents.send('pet-effect', effect);
+  sendToPetAndScene('pet-effect', effect);
 }
 
 function handleTaskTransition(transition) {
@@ -2486,10 +3112,11 @@ function pruneTaskLeases(leaseDirectory) {
   if (taskLeasePruneInFlight) return;
   const senderPath = getAgentEventSenderPath();
   if (!fs.existsSync(senderPath)) return;
+  const invocation = getAgentSenderInvocation(['--prune', '--lease-directory', leaseDirectory]);
   taskLeasePruneInFlight = true;
   execFile(
-    senderPath,
-    ['--prune', '--lease-directory', leaseDirectory],
+    invocation.command,
+    invocation.args,
     { timeout: 2000, windowsHide: true },
     (error) => {
       taskLeasePruneInFlight = false;
@@ -2509,7 +3136,8 @@ function setupAgentBridge() {
   }
   updateAgentState(taskTracker.snapshot());
   emitTaskStatus();
-  agentBridge = new AgentBridge(path.join(app.getPath('userData'), 'agent-events.sock'), {
+  agentBridge = new AgentBridge(getAgentSocketPath(), {
+    platform: process.platform,
     onEvent: (event) => {
       taskLeasePollEpoch.invalidate();
       if (!isProviderEnabled(event.provider)) return;
@@ -2569,30 +3197,32 @@ async function connectAgentIntegration(provider, force = false) {
     }
     if (provider === 'claude') {
       status = await integrationManager.inspect('claude');
-      if (status.state === 'connected' && !force) {
+      if (isMacOS) {
+        if (status.state === 'connected' && !force) {
+          setAgentIntegrationReceiving(provider, true);
+          return { ...status, changed: false, restartRequired: false, receiveEnabled: true };
+        }
+        const operation = status.state === 'legacy' ? 'migrate' : force ? 'repair' : 'install';
+        const prepared = integrationManager.prepareClaudeTerminalAction(process.execPath, operation);
+        const openError = await shell.openPath(prepared.commandPath);
+        if (openError) throw new Error(`无法打开 Terminal 安装窗口：${openError}`);
         setAgentIntegrationReceiving(provider, true);
-        return { ...status, changed: false, restartRequired: false, receiveEnabled: true };
+        if (operation === 'migrate') {
+          connectionHealth.clear(provider);
+          emitConnectionHealth(provider);
+        }
+        return {
+          provider,
+          state: 'terminal-opened',
+          cliFound: true,
+          installed: status.installed,
+          enabled: status.enabled,
+          changed: false,
+          restartRequired: true,
+          operation,
+          receiveEnabled: true,
+        };
       }
-      const operation = status.state === 'legacy' ? 'migrate' : force ? 'repair' : 'install';
-      const prepared = integrationManager.prepareClaudeTerminalAction(process.execPath, operation);
-      const openError = await shell.openPath(prepared.commandPath);
-      if (openError) throw new Error(`无法打开 Terminal 安装窗口：${openError}`);
-      setAgentIntegrationReceiving(provider, true);
-      if (operation === 'migrate') {
-        connectionHealth.clear(provider);
-        emitConnectionHealth(provider);
-      }
-      return {
-        provider,
-        state: 'terminal-opened',
-        cliFound: true,
-        installed: status.installed,
-        enabled: status.enabled,
-        changed: false,
-        restartRequired: true,
-        operation,
-        receiveEnabled: true,
-      };
     }
     const migrating = status?.state === 'legacy';
     if (migrating) {
@@ -2622,7 +3252,7 @@ async function connectAgentIntegration(provider, force = false) {
 
 async function disconnectAgentIntegration(provider) {
   try {
-    if (provider === 'claude') {
+    if (provider === 'claude' && isMacOS) {
       const prepared = integrationManager.prepareClaudeTerminalAction(process.execPath, 'disconnect');
       const openError = await shell.openPath(prepared.commandPath);
       if (openError) throw new Error(`无法打开 Terminal 断开窗口：${openError}`);
@@ -2700,6 +3330,7 @@ if (hasSingleInstanceLock) app.on('second-instance', revealExistingInstance);
 
 if (hasSingleInstanceLock) app.whenReady().then(() => {
   if (app.dock) app.dock.hide();
+  nativeTheme.on('updated', syncAuxiliaryWindowBackgrounds);
   configStore = new ConfigStore(app.getPath('userData'));
   config = configStore.load();
   if (configStore.loadWarning) reportRuntimeError('Settings', configStore.loadWarning);
@@ -2772,7 +3403,7 @@ if (hasSingleInstanceLock) app.whenReady().then(() => {
   ipcMain.handle('character-pack:get', () => getCharacterPayload());
   ipcMain.handle('pet-config:get', () => getPetConfigPayload());
   ipcMain.handle('performance-sample:get', (event) => {
-    assertPetSender(event);
+    assertPetSceneSender(event);
     return config.performance.panelEnabled ? latestPerformanceSample : null;
   });
   ipcMain.handle('agent-state:get', () => ({
@@ -2850,15 +3481,15 @@ if (hasSingleInstanceLock) app.whenReady().then(() => {
     });
   });
   ipcMain.handle('clock-summary:get', (event) => {
-    assertPetSender(event);
+    assertPetSceneSender(event);
     return getClockSummaryPayload();
   });
   ipcMain.handle('clock-alert:snooze', (event, id, minutes) => {
-    assertPetSender(event);
+    assertPetSceneSender(event);
     return getClockSummaryPayload(clockService.snoozeAlert(id, minutes));
   });
   ipcMain.handle('clock-alert:dismiss', (event, id) => {
-    assertPetSender(event);
+    assertPetSceneSender(event);
     return getClockSummaryPayload(clockService.dismissAlert(id));
   });
   // The DIY editor draws a live preview, so it needs the pack's own art. Only
@@ -2983,6 +3614,8 @@ if (hasSingleInstanceLock) app.whenReady().then(() => {
   createApplicationMenu();
   createTray();
   createWindow();
+  createSceneWindow();
+  createClockAlertWindow();
   syncPerformanceMonitoring();
   setupDisplayMonitors();
   setupSystemMonitors();
@@ -2991,6 +3624,8 @@ if (hasSingleInstanceLock) app.whenReady().then(() => {
     resourcesRoot: getIntegrationResourcesRoot(),
     dataRoot: path.join(app.getPath('userData'), 'managed-integrations'),
     eventSenderPath: getAgentEventSenderPath(),
+    agentSocketPath: getAgentSocketPath(),
+    platform: process.platform,
   });
   setupAgentBridge();
   if (process.argv.includes('--settings')) createSettingsWindow();
@@ -3017,6 +3652,7 @@ app.on('before-quit', (event) => {
   clearInterval(taskMaintenanceTimer);
   clearInterval(taskLeasePollTimer);
   clearInterval(performanceSampleTimer);
+  nativeTheme.removeListener('updated', syncAuxiliaryWindowBackgrounds);
   if (clockService) clockService.stop();
   if (calendarService) calendarService.stop();
   if (agentBridge) agentBridge.stop();

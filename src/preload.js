@@ -1,6 +1,9 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
-contextBridge.exposeInMainWorld('petAPI', {
+// Sandboxed preload scripts only receive Electron's limited require shim, so
+// keep this platform gate self-contained instead of importing app modules.
+const petDialogueEnabled = process.platform !== 'win32';
+const petAPI = {
   getCharacterPack: () => ipcRenderer.invoke('character-pack:get'),
   getPetConfig: () => ipcRenderer.invoke('pet-config:get'),
   getAgentState: () => ipcRenderer.invoke('agent-state:get'),
@@ -14,12 +17,11 @@ contextBridge.exposeInMainWorld('petAPI', {
   onClockState: (callback) => ipcRenderer.on('clock-state', (_event, state) => callback(state)),
   onCharacterPack: (callback) => ipcRenderer.on('character-pack', (_event, pack) => callback(pack)),
   onPetLayout: (callback) => ipcRenderer.on('pet-layout', (_event, layout) => callback(layout)),
+  onSceneLayout: (callback) => ipcRenderer.on('scene-layout', (_event, layout) => callback(layout)),
+  reportSceneAlertBounds: (bounds) => ipcRenderer.send('scene-alert-bounds', bounds),
   onPetConfig: (callback) => ipcRenderer.on('pet-config', (_event, config) => callback(config)),
   onPerformanceSample: (callback) => ipcRenderer.on('performance-sample', (_event, sample) => callback(sample)),
   onBump: (callback) => ipcRenderer.on('bump', () => callback()),
-  onDialogueReaction: (callback) => ipcRenderer.on('dialogue-reaction', (_event, reaction) => callback(reaction)),
-  onChatInvite: (callback) => ipcRenderer.on('chat-invite', (_event, invite) => callback(invite)),
-  openChat: () => ipcRenderer.send('pet-open-chat'),
   onPetAction: (callback) => ipcRenderer.on('pet-action', (_event, action) => callback(action)),
   onPetEffect: (callback) => ipcRenderer.on('pet-effect', (_event, effect) => callback(effect)),
   onCheckHover: (callback) => ipcRenderer.on('check-hover', (_event, x, y) => callback(x, y)),
@@ -35,4 +37,14 @@ contextBridge.exposeInMainWorld('petAPI', {
   dragMove: (dx, dy) => ipcRenderer.send('drag-move', dx, dy),
   dragEnd: (vx, vy) => ipcRenderer.send('drag-end', vx, vy),
   reportVisualBounds: (bounds) => ipcRenderer.send('pet-visual-bounds', bounds),
-});
+};
+
+if (petDialogueEnabled) {
+  Object.assign(petAPI, {
+    onDialogueReaction: (callback) => ipcRenderer.on('dialogue-reaction', (_event, reaction) => callback(reaction)),
+    onChatInvite: (callback) => ipcRenderer.on('chat-invite', (_event, invite) => callback(invite)),
+    openChat: () => ipcRenderer.send('pet-open-chat'),
+  });
+}
+
+contextBridge.exposeInMainWorld('petAPI', Object.freeze(petAPI));

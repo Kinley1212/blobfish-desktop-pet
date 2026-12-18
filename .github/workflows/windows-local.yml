@@ -1,0 +1,199 @@
+name: Windows local edition
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "src/**"
+      - "integrations/**"
+      - "native-appkit/App/AppIcon.icns"
+      - "native-appkit/App/Info.plist"
+      - "resources/windows/**"
+      - "scripts/generate-windows-icon.js"
+      - "scripts/generate-windows-release-manifest.js"
+      - "scripts/package-win.js"
+      - "scripts/windows-agent-event-sender.ps1"
+      - "scripts/windows-calendar-helper.ps1"
+      - "test/**"
+      - "package.json"
+      - "package-lock.json"
+      - ".github/workflows/windows-local.yml"
+  pull_request:
+    paths:
+      - "src/**"
+      - "integrations/**"
+      - "native-appkit/App/AppIcon.icns"
+      - "native-appkit/App/Info.plist"
+      - "resources/windows/**"
+      - "scripts/generate-windows-icon.js"
+      - "scripts/generate-windows-release-manifest.js"
+      - "scripts/package-win.js"
+      - "scripts/windows-agent-event-sender.ps1"
+      - "scripts/windows-calendar-helper.ps1"
+      - "test/**"
+      - "package.json"
+      - "package-lock.json"
+      - ".github/workflows/windows-local.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  package-windows-x64:
+    name: Test and package Windows x64
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.12.0"
+          cache: npm
+      - name: Install locked dependencies
+        run: npm ci
+      - name: Run tests
+        run: npm test
+      - name: Package per-user installer, portable app, and zip
+        run: npm run package:win:x64
+      - name: Generate Windows update manifest
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = & node -e "process.stdout.write(require('./scripts/package-win').readNativeVersion())"
+          if ($LASTEXITCODE -ne 0) { throw 'Could not read the Windows package version' }
+          if ($version -match '-') {
+            Write-Host "Skipping latest-update manifest for prerelease $version"
+          } else {
+            node scripts/generate-windows-release-manifest.js release/windows-x64
+            if ($LASTEXITCODE -ne 0) { throw 'Could not generate the Windows update manifest' }
+          }
+      - name: Inspect packaged application
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $output = Join-Path $PWD 'release/windows-x64'
+          foreach ($pattern in @('*-Setup.exe', '*-Portable.exe', '*.zip')) {
+            $artifacts = @(Get-ChildItem -Path $output -File -Filter $pattern)
+            if ($artifacts.Count -ne 1) {
+              throw "Expected one $pattern artifact, found $($artifacts.Count)"
+            }
+          }
+          $manifestPath = Join-Path $output 'blobfish-windows-latest.json'
+          $version = & node -e "process.stdout.write(require('./scripts/package-win').readNativeVersion())"
+          if ($version -notmatch '-' -and -not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
+            throw 'Windows update manifest was not generated'
+          }
+          if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
+            $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+            if ($manifest.channel -ne 'windows-local' -or -not $manifest.assets.x64.digest.StartsWith('sha256:')) {
+              throw 'Windows update manifest is invalid'
+            }
+          }
+
+          $asar = Get-ChildItem -Path $output -Recurse -File -Filter 'app.asar' | Select-Object -First 1
+          if (-not $asar) { throw 'Packaged app.asar was not found' }
+          $packagedVersion = & node -e "const asar=require('@electron/asar'); const manifest=JSON.parse(asar.extractFile(process.argv[1],'package.json').toString('utf8')); process.stdout.write(manifest.version)" $asar.FullName
+          if ($LASTEXITCODE -ne 0) { throw 'Could not read packaged app version' }
+          if ($packagedVersion -ne $version) {
+            throw "Packaged version $packagedVersion does not match product version $version"
+          }
+          $entries = @(& node 'node_modules/@electron/asar/bin/asar.js' list $asar.FullName)
+          if ($LASTEXITCODE -ne 0) { throw 'Could not list packaged app.asar' }
+          $entries = @($entries | ForEach-Object { $_.Replace('\', '/') })
+
+          foreach ($required in @(
+            '/src/main.js',
+            '/src/index.html',
+            '/src/renderer.js',
+            '/src/settings.html',
+            '/src/clock.html',
+            '/src/core/clock-engine.js',
+            '/src/core/pet-scene-layout.js',
+            '/src/core/pet-surface-mode.js',
+            '/src/core/reminder-scheduler.js',
+            '/src/core/startup-launch.js',
+            '/src/core/product-profile.js',
+            '/src/core/windows-release-updater.js',
+            '/src/packs/characters/blobfish/manifest.json',
+            '/src/packs/languages/blobfish-zh-TW/manifest.json'
+          )) {
+            if ($entries -notcontains $required) { throw "Required package entry is missing: $required" }
+          }
+          foreach ($forbidden in @(
+            '/src/dialogue.html',
+            '/src/dialogue.js',
+            '/src/dialogue-preload.js',
+            '/src/styles/dialogue.css',
+            '/src/core/dialogue-loader.js',
+            '/src/core/dialogue-model.js',
+            '/src/core/mini-games.js'
+          )) {
+            if ($entries -contains $forbidden) { throw "Forbidden package entry exists: $forbidden" }
+          }
+          foreach ($forbiddenPrefix in @(
+            '/src/packs/dialogues/',
+            '/src/packs/accessories/message-envelope/',
+            '/src/packs/accessories/message-flying-letter/',
+            '/src/packs/accessories/message-mailbox/',
+            '/src/packs/accessories/message-sea-mail/'
+          )) {
+            if ($entries | Where-Object { $_.StartsWith($forbiddenPrefix) }) {
+              throw "Forbidden social package content exists under: $forbiddenPrefix"
+            }
+          }
+
+          $resources = Split-Path -Parent $asar.FullName
+          foreach ($requiredResource in @(
+            'windows/AppIcon.ico',
+            'native/windows-agent-event-sender.ps1',
+            'platform/windows-calendar-helper.ps1',
+            'integrations/codex/.agents/plugins/marketplace.json',
+            'integrations/codex/plugins/blobfish-agent-bridge/.codex-plugin/plugin.json',
+            'integrations/codex/plugins/blobfish-agent-bridge/hooks/hooks.json',
+            'integrations/claude-code/.claude-plugin/marketplace.json',
+            'integrations/claude-code/blobfish-agent-bridge/.claude-plugin/plugin.json',
+            'integrations/claude-code/blobfish-agent-bridge/hooks/hooks.json'
+          )) {
+            $resourcePath = Join-Path $resources $requiredResource
+            if (-not (Test-Path -LiteralPath $resourcePath -PathType Leaf)) {
+              throw "Required Windows resource is missing: $requiredResource"
+            }
+          }
+
+          $leaseSmoke = Join-Path $env:RUNNER_TEMP 'blobfish-lease-smoke'
+          & powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $resources 'native/windows-agent-event-sender.ps1') --prune --lease-directory $leaseSmoke
+          if ($LASTEXITCODE -ne 0) { throw 'Windows agent sender smoke test failed' }
+
+          $calendarResult = & powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $resources 'platform/windows-calendar-helper.ps1') --status --minutes 1
+          if ($LASTEXITCODE -ne 0) { throw 'Windows calendar helper smoke test failed' }
+          $calendarPayload = $calendarResult | ConvertFrom-Json
+          if (@('authorized', 'unavailable') -notcontains $calendarPayload.status) {
+            throw "Windows calendar helper returned an invalid status: $($calendarPayload.status)"
+          }
+      - name: Write artifact checksums
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $output = Join-Path $PWD 'release/windows-x64'
+          $artifacts = @(Get-ChildItem -Path $output -File | Where-Object {
+            $_.Name -match 'Blobfish-Windows-Local-.+-x64-(Setup|Portable)\.exe$' -or
+            $_.Name -match 'Blobfish-Windows-Local-.+-x64\.zip$'
+          } | Sort-Object Name)
+          if ($artifacts.Count -ne 3) { throw "Expected three Windows artifacts, found $($artifacts.Count)" }
+          $lines = $artifacts | ForEach-Object {
+            $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash *$($_.Name)"
+          }
+          Set-Content -LiteralPath (Join-Path $output 'SHA256SUMS.txt') -Value $lines -Encoding ascii
+      - name: Upload Windows packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: blobfish-windows-local-x64
+          path: |
+            release/windows-x64/*-Setup.exe
+            release/windows-x64/*-Portable.exe
+            release/windows-x64/*.zip
+            release/windows-x64/blobfish-windows-latest.json
+            release/windows-x64/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14

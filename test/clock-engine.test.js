@@ -9,6 +9,7 @@ const {
   getNextAlarmOccurrence,
   getNextDueAt,
   reconcileClockState,
+  shouldShowClockAccessory,
   validateClockState,
 } = require('../src/core/clock-engine');
 
@@ -94,6 +95,40 @@ test('old timer is reported as missed instead of ringing late', () => {
   assert.equal(result.events.missed.length, 1);
 });
 
+test('only quick timers hold the clock during their final fifteen minutes', () => {
+  const now = new Date(2026, 6, 29, 10, 0).getTime();
+  const settingsTimer = createTimer({ durationMinutes: 10 }, 'settings-timer', now);
+  assert.equal(shouldShowClockAccessory(state({ timer: settingsTimer }), now), false);
+
+  const quickTimer = createTimer({ durationMinutes: 25, source: 'quick' }, 'quick-timer', now);
+  assert.equal(shouldShowClockAccessory(state({ timer: quickTimer }), now + 9 * 60 * 1000), false);
+  assert.equal(shouldShowClockAccessory(state({ timer: quickTimer }), now + 10 * 60 * 1000 - 1), false);
+  assert.equal(shouldShowClockAccessory(state({ timer: quickTimer }), now + 10 * 60 * 1000), true);
+
+  const paused = state({
+    timer: { ...quickTimer, state: 'paused', dueAtMs: null, remainingMs: 15 * 60 * 1000 },
+  });
+  assert.equal(shouldShowClockAccessory(paused, now), true);
+});
+
+test('an enabled alarm or any live alert keeps the clock visible', () => {
+  const now = new Date(2026, 6, 29, 10, 0).getTime();
+  const alarm = createAlarm({ mode: 'daily', time: '11:00' }, 'alarm-visible', now);
+  assert.equal(shouldShowClockAccessory(state({ alarms: [alarm] }), now), true);
+  assert.equal(shouldShowClockAccessory(state({
+    alerts: [{
+      id: 'timer-alert-visible',
+      sourceType: 'timer',
+      sourceId: 'timer-source-visible',
+      label: '',
+      originalDueAtMs: now,
+      dueAtMs: now,
+      state: 'ringing',
+      ringStartedAtMs: now,
+    }],
+  }), now), true);
+});
+
 test('one-time alarm disables itself after firing', () => {
   const due = new Date(2026, 6, 29, 10, 30).getTime();
   const alarm = createAlarm({
@@ -131,6 +166,19 @@ test('next due considers timer, snoozed alert and alarms', () => {
     lastReconciledAtMs: now,
   });
   assert.equal(getNextDueAt(clock, now, [1, 2, 3, 4, 5]), now + 5 * 60 * 1000);
+});
+
+test('quick timer scheduler wakes exactly when the final fifteen minutes begin', () => {
+  const now = new Date(2026, 6, 29, 10, 0).getTime();
+  const timer = createTimer({ durationMinutes: 25, source: 'quick' }, 'quick-next', now);
+  assert.equal(
+    getNextDueAt(state({ timer }), now, [1, 2, 3, 4, 5]),
+    now + 10 * 60 * 1000,
+  );
+  assert.equal(
+    getNextDueAt(state({ timer }), now + 10 * 60 * 1000, [1, 2, 3, 4, 5]),
+    now + 25 * 60 * 1000,
+  );
 });
 
 test('labels reject control characters after normalization and stay bounded', () => {

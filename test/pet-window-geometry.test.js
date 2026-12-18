@@ -10,11 +10,29 @@ const {
   PET_SCALE_MIN,
   PET_WINDOW_HEIGHT,
   PET_WINDOW_WIDTH,
+  calculatePetHomePlacement,
   calculatePetMetrics,
   calculatePetRecoveryPlacement,
   calculateVerticalRoamPlacement,
   getMaxPetScale,
 } = require('../src/core/pet-window-geometry');
+
+test('locate action returns the pet to the primary work area bottom center', () => {
+  const metrics = calculatePetMetrics(
+    { width: 110, height: 90 },
+    1,
+    { width: PET_WINDOW_WIDTH, height: PET_WINDOW_HEIGHT, bottomMargin: PET_BOTTOM_MARGIN },
+  );
+  const home = calculatePetHomePlacement(
+    { x: -1920, y: -180, width: 1920, height: 1080 },
+    metrics,
+  );
+
+  assert.equal(home.petLeft + metrics.width / 2, -960);
+  assert.equal(home.petTop + metrics.height, 900);
+  assert.equal(home.windowX + metrics.offsetX, home.petLeft);
+  assert.equal(home.windowY + home.topOffset, home.petTop);
+});
 
 test('renderer viewport stays in sync with the native pet window', () => {
   const css = fs.readFileSync(path.join(__dirname, '../src/styles/app.css'), 'utf8');

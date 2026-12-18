@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const fs = require('fs');
 const net = require('net');
 const path = require('path');
@@ -5,10 +6,31 @@ const { validateAgentEvent } = require('./agent-event-schema');
 
 const MAX_MESSAGE_BYTES = 16 * 1024;
 const DEFAULT_CONNECTION_IDLE_TIMEOUT_MS = 5_000;
+const WINDOWS_PIPE_PREFIX = '\\\\.\\pipe\\';
+
+function resolveAgentEndpoint(socketPath, options = {}) {
+  if (typeof socketPath !== 'string' || !socketPath.trim()) {
+    throw new TypeError('Agent bridge endpoint is required');
+  }
+  const platform = options.platform || process.platform;
+  if (platform !== 'win32') return socketPath;
+  if (socketPath.startsWith(WINDOWS_PIPE_PREFIX)) {
+    if (!/^\\\\\.\\pipe\\[A-Za-z0-9._-]{1,160}$/.test(socketPath)) {
+      throw new Error('Agent bridge named pipe is invalid');
+    }
+    return socketPath;
+  }
+
+  const normalizedPath = path.win32.resolve(socketPath).toLowerCase();
+  const digest = crypto.createHash('sha256').update(normalizedPath, 'utf8').digest('hex').slice(0, 24);
+  return `${WINDOWS_PIPE_PREFIX}blobfish-agent-events-${digest}`;
+}
 
 class AgentBridge {
   constructor(socketPath, options = {}) {
     this.socketPath = socketPath;
+    this.platform = options.platform || process.platform;
+    this.endpoint = resolveAgentEndpoint(socketPath, { platform: this.platform });
     this.onEvent = options.onEvent || (() => {});
     this.onError = options.onError || (() => {});
     this.connectionIdleTimeoutMs = Number.isFinite(options.connectionIdleTimeoutMs)
@@ -21,17 +43,19 @@ class AgentBridge {
 
   start() {
     if (this.server) return Promise.resolve();
-    if (Buffer.byteLength(this.socketPath) > 100) {
+    if (this.platform !== 'win32' && Buffer.byteLength(this.endpoint) > 100) {
       return Promise.reject(new Error('Agent bridge socket path is too long for macOS'));
     }
 
-    const directory = path.dirname(this.socketPath);
-    fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-    fs.chmodSync(directory, 0o700);
-    if (fs.existsSync(this.socketPath)) {
-      const stat = fs.lstatSync(this.socketPath);
-      if (!stat.isSocket()) return Promise.reject(new Error('Agent bridge path exists and is not a socket'));
-      fs.unlinkSync(this.socketPath);
+    if (this.platform !== 'win32') {
+      const directory = path.dirname(this.endpoint);
+      fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+      fs.chmodSync(directory, 0o700);
+      if (fs.existsSync(this.endpoint)) {
+        const stat = fs.lstatSync(this.endpoint);
+        if (!stat.isSocket()) return Promise.reject(new Error('Agent bridge path exists and is not a socket'));
+        fs.unlinkSync(this.endpoint);
+      }
     }
 
     this.server = net.createServer((socket) => this.handleConnection(socket));
@@ -43,9 +67,9 @@ class AgentBridge {
         reject(error);
       };
       this.server.once('error', onStartupError);
-      this.server.listen(this.socketPath, () => {
+      this.server.listen(this.endpoint, () => {
         this.server.removeListener('error', onStartupError);
-        fs.chmodSync(this.socketPath, 0o600);
+        if (this.platform !== 'win32') fs.chmodSync(this.endpoint, 0o600);
         resolve();
       });
     });
@@ -110,9 +134,9 @@ class AgentBridge {
   }
 
   removeSocketFile() {
-    if (!fs.existsSync(this.socketPath)) return;
-    const stat = fs.lstatSync(this.socketPath);
-    if (stat.isSocket()) fs.unlinkSync(this.socketPath);
+    if (this.platform === 'win32' || !fs.existsSync(this.endpoint)) return;
+    const stat = fs.lstatSync(this.endpoint);
+    if (stat.isSocket()) fs.unlinkSync(this.endpoint);
   }
 }
 
@@ -120,4 +144,6 @@ module.exports = {
   AgentBridge,
   DEFAULT_CONNECTION_IDLE_TIMEOUT_MS,
   MAX_MESSAGE_BYTES,
+  WINDOWS_PIPE_PREFIX,
+  resolveAgentEndpoint,
 };

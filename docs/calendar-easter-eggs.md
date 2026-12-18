@@ -1,14 +1,4 @@
-# 场景台词与日历彩蛋交接
-
-本轮是源代码推送，不修改版本号、不发安装包。保留未提交的 Windows 构建工作。
-
-## 台词资源
-
-- 四个语言包各新增 160 句，总计 640 句：100 句普通场景、36 句时间彩蛋、24 句日期彩蛋。
-- 普通场景覆盖 46 个现有事件；采用 weight=2 和场景冷却，不提高原来的闲聊频率。
-- 中英普通场景的触发条件/冷却逐条对应；水滴鱼繁体，小草团简体，英文各自有角色语气。
-- 保留原版台词及 3%/2% 电量保护；计时开始不误称全程拿钟，消息发出不误称对方已读。
-- 新文件统一使用小写 phrase ID；event 名保留现有大小写规范。不能仅检查 JSON，须通过真正的 language-pack-loader。
+# 场景台词与日历彩蛋维护
 
 ## 时间与日期
 
@@ -27,10 +17,8 @@
 - 原生首次轮询不发彩蛋，等待任务监控首次快照；本轮已安排作息/闲聊时也不发，防异步排队导致彩蛋刚出现就被覆盖。
 - 支持 macOS 13：用完整农历 dateComponents 获取闰月标志，不直接请求 macOS 14 才支持的 Calendar.Component.isLeapMonth。
 
-## 验证入口
+## 资源与验证
 
-- `node --test test/calendar-easter-eggs.test.js test/scenario-expansion.test.js test/language-pack-loader.test.js test/localization-pack-completeness.test.js`
-- `cd native-appkit && make test`
-- 语言包测试保留旧问候/错误资源数量，同时容许新增场景文件；禁用称呼使用词组正则，不能误把“人”等单字列为禁词。
-- 无视觉检查；未测试真实日期等待（用注入日期与随机数覆盖）。
-- 本轮验证：101/101 原生自检、54/54 相关 Node 测试通过，`node --check src/main.js` 和 `git diff --check` 通过。
+- 原版台词保持不变；新增台词通过 language-pack-loader 验证条件、冷却、ID 及角色语气。中英文触发条件对应，不因扩充内容提高闲聊频率。
+- Node：`node --test test/calendar-easter-eggs.test.js test/scenario-expansion.test.js test/language-pack-loader.test.js test/localization-pack-completeness.test.js`。
+- 原生：进入 `native-appkit` 执行 `make test`。日期与概率采用注入值验证；不能据此宣称真实日期等待或视觉效果已验收。

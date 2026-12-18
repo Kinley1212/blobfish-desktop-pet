@@ -6,6 +6,7 @@ const path = require('path');
 // maps to a built-in macOS system sound in /System/Library/Sounds, so nothing
 // needs to be bundled.
 const SYSTEM_SOUNDS_DIR = '/System/Library/Sounds';
+const WINDOWS_SYSTEM_SOUND_SCHEME = 'blobfish-windows-sound:';
 
 const TASK_COMPLETE_SOUNDS = Object.freeze([
   Object.freeze({ id: 'Glass', label: '玻璃叮（清脆）' }),
@@ -28,13 +29,16 @@ function isValidTaskCompleteSoundId(id) {
 
 // Returns the absolute path to the sound file for an id, or null if the id
 // isn't in the catalog (caller decides how to fall back).
-function taskCompleteSoundPath(id) {
+function taskCompleteSoundPath(id, options = {}) {
   if (!isValidTaskCompleteSoundId(id)) return null;
+  const platform = typeof options === 'string' ? options : (options.platform || process.platform);
+  if (platform === 'win32') return `${WINDOWS_SYSTEM_SOUND_SCHEME}${id}`;
   return path.join(SYSTEM_SOUNDS_DIR, `${id}.aiff`);
 }
 
 module.exports = {
   SYSTEM_SOUNDS_DIR,
+  WINDOWS_SYSTEM_SOUND_SCHEME,
   TASK_COMPLETE_SOUNDS,
   DEFAULT_NEEDS_INPUT_SOUND_ID,
   DEFAULT_TASK_COMPLETE_SOUND_ID,

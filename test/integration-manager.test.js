@@ -35,9 +35,45 @@ test('findExecutable discovers CLIs installed inside an nvm Node version', () =>
     fs.mkdirSync(path.dirname(executable), { recursive: true });
     fs.writeFileSync(executable, '#!/bin/sh\n');
     fs.chmodSync(executable, 0o755);
-    assert.equal(findExecutable('claude', { homeDirectory, environment: { PATH: '' } }), executable);
+    assert.equal(findExecutable('claude', {
+      homeDirectory,
+      environment: { PATH: '' },
+      platform: 'darwin',
+    }), executable);
   } finally {
     fs.rmSync(homeDirectory, { recursive: true, force: true });
+  }
+});
+
+test('findExecutable honors case-insensitive Windows PATH and PATHEXT shims', () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'blobfish-win-cli-'));
+  try {
+    const executable = path.join(directory, 'codex.CMD');
+    fs.writeFileSync(executable, '@echo off\r\n');
+    assert.equal(findExecutable('codex', {
+      homeDirectory: directory,
+      platform: 'win32',
+      environment: { Path: directory, PATHEXT: '.EXE;.CMD' },
+    }), executable);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('findExecutable checks the standard Windows npm shim directory', () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'blobfish-win-npm-'));
+  const appData = path.join(directory, 'AppData', 'Roaming');
+  const executable = path.join(appData, 'npm', 'claude.cmd');
+  fs.mkdirSync(path.dirname(executable), { recursive: true });
+  fs.writeFileSync(executable, '@echo off\r\n');
+  try {
+    assert.equal(findExecutable('claude', {
+      homeDirectory: directory,
+      platform: 'win32',
+      environment: { PATH: '', APPDATA: appData, PATHEXT: '.cmd' },
+    }), executable);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
   }
 });
 
@@ -57,6 +93,28 @@ test('runCommand ignores stdin and applies non-interactive CLI settings', async 
   assert.equal(capturedOptions.env.CI, '1');
   assert.equal(capturedOptions.env.NO_COLOR, '1');
   assert.equal(capturedOptions.env.TERM, 'dumb');
+});
+
+test('runCommand invokes Windows cmd shims through an encoded PowerShell request', async () => {
+  let invocation;
+  const result = await runCommand('C:\\Tools & Fish\\codex.cmd', ['plugin', 'list', '--json'], {
+    platform: 'win32',
+    environment: { PATH: 'C:\\Windows\\System32' },
+    powershellExecutable: 'C:\\Windows\\powershell.exe',
+  }, (command, args, options, callback) => {
+    invocation = { command, args, options };
+    callback(null, '{"installed":[]}', '');
+  });
+
+  assert.equal(result.stdout, '{"installed":[]}');
+  assert.equal(invocation.command, 'C:\\Windows\\powershell.exe');
+  assert.deepEqual(invocation.args.slice(0, 3), ['-NoLogo', '-NoProfile', '-NonInteractive']);
+  assert.equal(invocation.options.windowsHide, true);
+  const decoded = JSON.parse(Buffer.from(invocation.options.env.BLOBFISH_CLI_REQUEST, 'base64').toString('utf8'));
+  assert.deepEqual(decoded, {
+    command: 'C:\\Tools & Fish\\codex.cmd',
+    arguments: ['plugin', 'list', '--json'],
+  });
 });
 
 test('Claude status is read locally without launching its CLI from the GUI app', async () => {
@@ -334,13 +392,16 @@ test('Claude Terminal installer is generated with quoted fixed paths', () => {
       resourcesRoot,
       dataRoot: path.join(directory, 'data'),
       locateCli: () => '/fake/claude',
+      platform: 'darwin',
     });
     const prepared = manager.prepareClaudeTerminalInstaller(executable);
     const script = fs.readFileSync(prepared.commandPath, 'utf8');
     assert.match(script, /ELECTRON_RUN_AS_NODE=1/);
     assert.ok(script.includes(shellQuote(executable)));
     assert.ok(script.includes("'install'"));
-    assert.equal(fs.statSync(prepared.commandPath).mode & 0o777, 0o700);
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(prepared.commandPath).mode & 0o777, 0o700);
+    }
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }
@@ -494,12 +555,61 @@ test('prepare injects the bundled native sender into a plugin that requires it',
       resourcesRoot,
       dataRoot: path.join(directory, 'data'),
       eventSenderPath: sender,
+      platform: 'darwin',
       locateCli: () => null,
     });
     manager.prepare('codex');
     const installedSender = path.join(directory, 'data', 'codex', 'plugins', 'blobfish-agent-bridge', 'bin', 'blobfish-agent-event-sender');
     assert.equal(fs.readFileSync(installedSender, 'utf8'), 'native sender');
-    assert.equal(fs.statSync(installedSender).mode & 0o777, 0o700);
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(installedSender).mode & 0o777, 0o700);
+    }
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('prepare installs and wires the PowerShell sender for Windows hooks', () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'blobfish-windows-sender-'));
+  const resourcesRoot = path.join(directory, 'resources');
+  const pluginRoot = path.join(resourcesRoot, 'codex', 'plugins', 'blobfish-agent-bridge');
+  const sender = path.join(directory, 'windows-agent-event-sender.ps1');
+  const socketPath = 'C:\\Users\\Fish\\AppData\\Roaming\\blobfish-desktop-pet\\agent-events.sock';
+  createResources(resourcesRoot, 'codex');
+  fs.mkdirSync(path.join(pluginRoot, 'hooks'), { recursive: true });
+  fs.writeFileSync(path.join(pluginRoot, 'hooks', 'hooks.json'), JSON.stringify({
+    hooks: {
+      UserPromptSubmit: [{ hooks: [{
+        type: 'command',
+        command: '"$PLUGIN_ROOT/bin/blobfish-agent-event-sender" --provider codex',
+        timeout: 2,
+      }] }],
+    },
+  }));
+  fs.writeFileSync(sender, '# sender');
+  try {
+    const dataRoot = path.join(directory, 'data');
+    const manager = new IntegrationManager({
+      resourcesRoot,
+      dataRoot,
+      eventSenderPath: sender,
+      agentSocketPath: socketPath,
+      platform: 'win32',
+      locateCli: () => null,
+    });
+    manager.prepare('codex');
+    const installedPlugin = path.join(dataRoot, 'codex', 'plugins', 'blobfish-agent-bridge');
+    assert.equal(
+      fs.readFileSync(path.join(installedPlugin, 'bin', 'blobfish-agent-event-sender.ps1'), 'utf8'),
+      '# sender',
+    );
+    const installedHooks = JSON.parse(fs.readFileSync(path.join(installedPlugin, 'hooks', 'hooks.json'), 'utf8'));
+    const command = installedHooks.hooks.UserPromptSubmit[0].hooks[0].command;
+    assert.match(command, /^powershell\.exe /);
+    assert.match(command, /blobfish-agent-event-sender\.ps1/);
+    assert.ok(command.includes(socketPath));
+    assert.match(command, /--provider/);
+    assert.equal(installedHooks.hooks.UserPromptSubmit[0].hooks[0].timeout, 5);
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }

@@ -1,6 +1,12 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { CalendarService, parseCalendarOutput } = require('../src/core/calendar-service');
+const {
+  BUSY_DAY_EVENT_THRESHOLD,
+  CalendarService,
+  UPCOMING_NOTICE_MS,
+  parseCalendarOutput,
+  readCalendar,
+} = require('../src/core/calendar-service');
 
 test('validates and converts calendar helper output', () => {
   const result = parseCalendarOutput(JSON.stringify({
@@ -12,9 +18,42 @@ test('validates and converts calendar helper output', () => {
   assert.throws(() => parseCalendarOutput('{"status":"authorized","events":[{"id":"x"}]}'), /metadata/);
 });
 
+test('accepts an unavailable calendar provider without inventing events', () => {
+  const result = parseCalendarOutput(JSON.stringify({
+    status: 'unavailable',
+    events: [],
+    error: 'No compatible local calendar provider was found',
+  }));
+  assert.equal(result.status, 'unavailable');
+  assert.deepEqual(result.events, []);
+});
+
+test('passes platform helper arguments before the calendar query arguments', async () => {
+  const calls = [];
+  const result = await readCalendar('powershell.exe', {
+    helperArgs: ['-NoProfile', '-File', 'calendar.ps1'],
+    requestAccess: false,
+    horizonMinutes: 90,
+  }, (command, args, options, callback) => {
+    calls.push({ command, args, options });
+    callback(null, '{"status":"authorized","events":[]}');
+  });
+
+  assert.equal(result.status, 'authorized');
+  assert.deepEqual(calls[0].args, [
+    '-NoProfile',
+    '-File',
+    'calendar.ps1',
+    '--status',
+    '--minutes',
+    '90',
+  ]);
+  assert.equal(calls[0].options.timeout, 30000);
+});
+
 test('emits upcoming and starting once while ignoring all-day events', () => {
   const emitted = [];
-  const now = new Date('2026-07-15T09:50:00Z');
+  const now = new Date('2026-07-15T09:45:00Z');
   const service = new CalendarService({ helperPath: '/unused', onEvent: (event) => emitted.push(event), now: () => now });
   service.events = [
     { id: 'meeting', title: '评审', start: new Date('2026-07-15T10:00:00Z'), end: new Date('2026-07-15T10:30:00Z'), allDay: false },
@@ -26,7 +65,52 @@ test('emits upcoming and starting once while ignoring all-day events', () => {
   service.evaluate(new Date('2026-07-15T10:00:20Z'));
   service.evaluate(new Date('2026-07-15T10:00:20Z'));
   assert.deepEqual(emitted.map((event) => event.type), ['upcoming', 'starting']);
-  assert.equal(emitted[0].minutes, 10);
+  assert.equal(emitted[0].minutes, 15);
+});
+
+test('calendar thresholds are 15 minutes and six same-day timed events', () => {
+  assert.equal(UPCOMING_NOTICE_MS, 15 * 60 * 1000);
+  assert.equal(BUSY_DAY_EVENT_THRESHOLD, 6);
+
+  const emitted = [];
+  const now = new Date(2026, 6, 15, 9, 0, 0, 0);
+  const service = new CalendarService({
+    helperPath: '/unused',
+    onEvent: (event) => emitted.push(event),
+  });
+  const makeEvent = (id, start) => ({
+    id,
+    title: id,
+    start,
+    end: new Date(start.getTime() + 30 * 60 * 1000),
+    allDay: false,
+  });
+
+  service.events = [
+    makeEvent('at-threshold', new Date(now.getTime() + UPCOMING_NOTICE_MS)),
+    makeEvent('outside-threshold', new Date(now.getTime() + UPCOMING_NOTICE_MS + 1)),
+  ];
+  service.evaluate(now);
+  assert.deepEqual(
+    emitted.filter((event) => event.type === 'upcoming').map((event) => event.event.id),
+    ['at-threshold'],
+  );
+
+  emitted.length = 0;
+  const sameDayEvents = Array.from({ length: BUSY_DAY_EVENT_THRESHOLD }, (_, index) => (
+    makeEvent(`busy-${index}`, new Date(2026, 6, 15, 12, index, 0, 0))
+  ));
+  service.events = sameDayEvents.slice(0, BUSY_DAY_EVENT_THRESHOLD - 1);
+  service.evaluateBusyDay(now);
+  assert.equal(emitted.some((event) => event.type === 'busyDay'), false);
+
+  service.events = sameDayEvents;
+  service.evaluateBusyDay(now);
+  service.evaluateBusyDay(now);
+  assert.deepEqual(
+    emitted.filter((event) => event.type === 'busyDay').map((event) => event.count),
+    [BUSY_DAY_EVENT_THRESHOLD],
+  );
 });
 
 test('ignores a calendar result that finishes after the integration is disabled', async () => {

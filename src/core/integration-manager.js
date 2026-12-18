@@ -27,6 +27,17 @@ const PROVIDERS = Object.freeze({
     listMarketplacesArgs: ['plugin', 'marketplace', 'list', '--json'],
   }),
 });
+const DEFAULT_WINDOWS_PATHEXT = Object.freeze(['.COM', '.EXE', '.BAT', '.CMD']);
+const WINDOWS_COMMAND_EXTENSIONS = new Set(['.bat', '.cmd']);
+const WINDOWS_COMMAND_SHIM = [
+  "$ErrorActionPreference = 'Stop'",
+  '$encoded = $env:BLOBFISH_CLI_REQUEST',
+  'Remove-Item Env:BLOBFISH_CLI_REQUEST -ErrorAction SilentlyContinue',
+  '$json = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($encoded))',
+  '$request = ConvertFrom-Json -InputObject $json',
+  '& $request.command @($request.arguments)',
+  'if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }',
+].join('; ');
 
 function comparePluginVersions(left, right) {
   const parse = (value) => {
@@ -49,27 +60,64 @@ function assertProvider(provider) {
   return PROVIDERS[provider];
 }
 
+function environmentValue(environment, name) {
+  if (Object.prototype.hasOwnProperty.call(environment, name)) return environment[name];
+  const normalizedName = name.toLowerCase();
+  const entry = Object.entries(environment).find(([key]) => key.toLowerCase() === normalizedName);
+  return entry?.[1];
+}
+
+function windowsExecutableNames(name, environment) {
+  if (path.extname(name)) return [name];
+  const configured = String(environmentValue(environment, 'PATHEXT') || '')
+    .split(';')
+    .map((extension) => extension.trim())
+    .filter((extension) => /^\.[A-Za-z0-9]+$/.test(extension));
+  const extensions = configured.length > 0 ? configured : DEFAULT_WINDOWS_PATHEXT;
+  return [...new Set(extensions.map((extension) => `${name}${extension}`))];
+}
+
 function findExecutable(name, options = {}) {
   const homeDirectory = options.homeDirectory || os.homedir();
   const environment = options.environment || process.env;
+  const platform = options.platform || process.platform;
+  const pathDelimiter = platform === 'win32' ? ';' : path.delimiter;
+  const executableNames = platform === 'win32'
+    ? windowsExecutableNames(name, environment)
+    : [name];
   const candidates = new Set();
-  for (const directory of (environment.PATH || '').split(path.delimiter).filter(Boolean)) {
-    candidates.add(path.join(directory, name));
+  const pathValue = environmentValue(environment, 'PATH') || '';
+  const directories = String(pathValue).split(pathDelimiter).map((entry) => entry.trim()).filter(Boolean);
+  if (platform === 'win32') {
+    const appData = environmentValue(environment, 'APPDATA');
+    const localAppData = environmentValue(environment, 'LOCALAPPDATA');
+    const nvmHome = environmentValue(environment, 'NVM_HOME');
+    const nvmSymlink = environmentValue(environment, 'NVM_SYMLINK');
+    if (appData) directories.push(path.join(appData, 'npm'));
+    if (localAppData) directories.push(path.join(localAppData, 'Microsoft', 'WindowsApps'));
+    if (nvmHome) directories.push(nvmHome);
+    if (nvmSymlink) directories.push(nvmSymlink);
+    directories.push(path.join(homeDirectory, '.local', 'bin'), path.join(homeDirectory, '.bun', 'bin'));
+  } else {
+    directories.push('/opt/homebrew/bin', '/usr/local/bin', path.join(homeDirectory, '.local', 'bin'));
   }
-  for (const directory of ['/opt/homebrew/bin', '/usr/local/bin', path.join(homeDirectory, '.local', 'bin')]) {
-    candidates.add(path.join(directory, name));
+  for (const directory of directories) {
+    for (const executableName of executableNames) candidates.add(path.join(directory, executableName));
   }
 
-  const nvmRoot = path.join(homeDirectory, '.nvm', 'versions', 'node');
-  try {
-    for (const version of fs.readdirSync(nvmRoot)) {
-      candidates.add(path.join(nvmRoot, version, 'bin', name));
-    }
-  } catch {}
+  if (platform !== 'win32') {
+    const nvmRoot = path.join(homeDirectory, '.nvm', 'versions', 'node');
+    try {
+      for (const version of fs.readdirSync(nvmRoot)) {
+        candidates.add(path.join(nvmRoot, version, 'bin', name));
+      }
+    } catch {}
+  }
 
   for (const candidate of candidates) {
     try {
-      fs.accessSync(candidate, fs.constants.X_OK);
+      fs.accessSync(candidate, platform === 'win32' ? fs.constants.F_OK : fs.constants.X_OK);
+      if (!fs.statSync(candidate).isFile()) continue;
       return candidate;
     } catch {}
   }
@@ -78,21 +126,34 @@ function findExecutable(name, options = {}) {
 
 function runCommand(command, args, options = {}, execFileImpl = execFile) {
   return new Promise((resolve, reject) => {
+    const platform = options.platform || process.platform;
+    const pathDelimiter = platform === 'win32' ? ';' : path.delimiter;
     const commandDirectory = path.dirname(command);
     const environment = {
       ...process.env,
       ...options.environment,
-      PATH: `${commandDirectory}${path.delimiter}${options.environment?.PATH || process.env.PATH || ''}`,
+      PATH: `${commandDirectory}${pathDelimiter}${environmentValue(options.environment || process.env, 'PATH') || ''}`,
       CI: '1',
       NO_COLOR: '1',
       TERM: 'dumb',
     };
-    const child = execFileImpl(command, args, {
+    let executable = command;
+    let commandArguments = args;
+    if (platform === 'win32' && WINDOWS_COMMAND_EXTENSIONS.has(path.extname(command).toLowerCase())) {
+      executable = options.powershellExecutable || 'powershell.exe';
+      environment.BLOBFISH_CLI_REQUEST = Buffer.from(JSON.stringify({
+        command,
+        arguments: args.map((argument) => String(argument)),
+      }), 'utf8').toString('base64');
+      commandArguments = ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', WINDOWS_COMMAND_SHIM];
+    }
+    const child = execFileImpl(executable, commandArguments, {
       timeout: options.timeoutMs || 30000,
       maxBuffer: 2 * 1024 * 1024,
       encoding: 'utf8',
       env: environment,
       stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: platform === 'win32',
     }, (error, stdout = '', stderr = '') => {
       if (error) {
         const detail = String(stderr || error.message).trim().slice(-600);
@@ -148,6 +209,81 @@ function readOptionalJson(filePath, label) {
 
 function shellQuote(value) {
   return `'${String(value).replace(/'/g, `'\\''`)}'`;
+}
+
+function windowsCommandQuote(value) {
+  const source = String(value);
+  if (source.includes('"') || /[\r\n]/.test(source)) throw new Error('Windows 命令路径无效');
+  return `"${source}"`;
+}
+
+function windowsSenderTargetName(eventSenderPath) {
+  const extension = path.extname(eventSenderPath).toLowerCase();
+  if (!['.exe', '.cmd', '.bat', '.ps1'].includes(extension)) {
+    throw new Error('Windows 任务状态发送器格式不受支持');
+  }
+  return `blobfish-agent-event-sender${extension}`;
+}
+
+function rewriteWindowsSenderHooks(provider, hooksPath, senderPath, socketPath = null) {
+  const document = readOptionalJson(hooksPath, '代理连接 hooks 清单');
+  if (!document?.hooks || typeof document.hooks !== 'object' || Array.isArray(document.hooks)) {
+    throw new Error('代理连接 hooks 清单不完整');
+  }
+  const extension = path.extname(senderPath).toLowerCase();
+  const endpointArgs = socketPath ? ['--socket-path', socketPath] : [];
+  let replacements = 0;
+
+  for (const registrations of Object.values(document.hooks)) {
+    if (!Array.isArray(registrations)) continue;
+    for (const registration of registrations) {
+      if (!Array.isArray(registration?.hooks)) continue;
+      for (const hook of registration.hooks) {
+        if (hook?.type !== 'command' || typeof hook.command !== 'string') continue;
+        if (!hook.command.includes('blobfish-agent-event-sender')) continue;
+        const providerArgs = provider === 'codex'
+          ? ['--provider', 'codex']
+          : (Array.isArray(hook.args) ? hook.args.map(String) : ['--provider', 'claude-code']);
+        const senderArgs = [...endpointArgs, ...providerArgs];
+        if (extension === '.ps1') {
+          const powershellArgs = [
+            '-NoLogo',
+            '-NoProfile',
+            '-NonInteractive',
+            '-ExecutionPolicy',
+            'Bypass',
+            '-File',
+            senderPath,
+            ...senderArgs,
+          ];
+          if (provider === 'claude') {
+            hook.command = 'powershell.exe';
+            hook.args = powershellArgs;
+          } else {
+            hook.command = [
+              'powershell.exe',
+              ...powershellArgs.map(windowsCommandQuote),
+            ].join(' ');
+            delete hook.args;
+          }
+        } else if (provider === 'claude') {
+          hook.command = senderPath;
+          hook.args = senderArgs;
+        } else {
+          hook.command = [windowsCommandQuote(senderPath), ...senderArgs.map(windowsCommandQuote)].join(' ');
+          delete hook.args;
+        }
+        // Windows PowerShell 5.1 can take longer than the native sender to
+        // cold-start on the first hook. Keep the host deadline bounded, but
+        // do not let the original two-second native budget kill valid events.
+        hook.timeout = Math.max(5, Number(hook.timeout) || 0);
+        replacements += 1;
+      }
+    }
+  }
+  if (replacements === 0) throw new Error('代理连接 hooks 清单没有发送器命令');
+  fs.writeFileSync(hooksPath, `${JSON.stringify(document, null, 2)}\n`, 'utf8');
+  return replacements;
 }
 
 function isOwnedPluginManifest(manifest) {
@@ -218,14 +354,18 @@ class IntegrationManager {
     this.resourcesRoot = options.resourcesRoot;
     this.dataRoot = options.dataRoot;
     this.eventSenderPath = options.eventSenderPath || null;
+    this.agentSocketPath = options.agentSocketPath || null;
     this.homeDirectory = options.homeDirectory || os.homedir();
     this.environment = options.environment || process.env;
+    this.platform = options.platform || process.platform;
     this.locateCli = options.locateCli || ((name) => findExecutable(name, {
       homeDirectory: this.homeDirectory,
       environment: this.environment,
+      platform: this.platform,
     }));
     this.run = options.run || ((command, args, commandOptions = {}) => runCommand(command, args, {
       environment: this.environment,
+      platform: this.platform,
       ...commandOptions,
     }));
   }
@@ -477,11 +617,20 @@ class IntegrationManager {
     const hooks = fs.existsSync(hooksPath) ? fs.readFileSync(hooksPath, 'utf8') : '';
     if (hooks.includes('blobfish-agent-event-sender')) {
       if (!this.eventSenderPath) throw new Error('内置任务状态发送器路径缺失');
-      fs.accessSync(this.eventSenderPath, fs.constants.R_OK | fs.constants.X_OK);
-      const senderTarget = path.join(pluginRoot, 'bin', 'blobfish-agent-event-sender');
+      const accessMode = this.platform === 'win32'
+        ? fs.constants.R_OK
+        : fs.constants.R_OK | fs.constants.X_OK;
+      fs.accessSync(this.eventSenderPath, accessMode);
+      const senderName = this.platform === 'win32'
+        ? windowsSenderTargetName(this.eventSenderPath)
+        : 'blobfish-agent-event-sender';
+      const senderTarget = path.join(pluginRoot, 'bin', senderName);
       fs.mkdirSync(path.dirname(senderTarget), { recursive: true, mode: 0o700 });
       fs.copyFileSync(this.eventSenderPath, senderTarget);
       fs.chmodSync(senderTarget, 0o700);
+      if (this.platform === 'win32') {
+        rewriteWindowsSenderHooks(provider, hooksPath, senderTarget, this.agentSocketPath);
+      }
     }
     const marketplacePath = provider === 'codex'
       ? path.join(target, '.agents', 'plugins', 'marketplace.json')
@@ -661,6 +810,7 @@ class IntegrationManager {
 }
 
 module.exports = {
+  DEFAULT_WINDOWS_PATHEXT,
   comparePluginVersions,
   IntegrationManager,
   LEGACY_PLUGIN_SELECTORS,
@@ -673,4 +823,8 @@ module.exports = {
   replaceDirectory,
   runCommand,
   shellQuote,
+  rewriteWindowsSenderHooks,
+  windowsCommandQuote,
+  windowsExecutableNames,
+  windowsSenderTargetName,
 };

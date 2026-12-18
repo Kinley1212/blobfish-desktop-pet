@@ -13,6 +13,12 @@ const completionEffect = document.getElementById('completion-effect');
 const performancePanel = document.getElementById('performance-panel');
 const performanceSystem = document.getElementById('performance-system');
 const performanceApp = document.getElementById('performance-app');
+const clockProp = document.getElementById('clock-prop');
+const petSurface = document.documentElement.dataset.petSurface || 'combined';
+const isPetSurface = petSurface === 'pet';
+const isSceneSurface = petSurface === 'scene';
+const isAlertSurface = petSurface === 'alert';
+const isCombinedSurface = petSurface === 'combined';
 const uiI18n = globalThis.uiI18n;
 const { buildCarouselLayout, nextTaskKey } = globalThis.taskCarouselModel;
 const { applyDiyToSvg } = globalThis.diyModel;
@@ -25,7 +31,12 @@ const {
 } = globalThis.accessoryModel;
 const { pickExpression } = globalThis.expressionMoods;
 const { calculateVisualTopOverflow } = globalThis.petVisualBounds;
+const { layoutPetScene } = globalThis.petSceneLayout;
 const { bootstrapRenderer, createAsyncGuard, createChatInviteIntent } = globalThis.rendererRuntime;
+
+// The scene keeps an invisible alert only as a layout measuring proxy; the
+// compact alert window is the sole interactive and accessible owner.
+if (isSceneSurface) clockAlert.setAttribute('aria-hidden', 'true');
 
 const VELOCITY_WINDOW_MS = 300;
 const BLINK_MIN_MS = 3500;
@@ -52,6 +63,7 @@ const PETTING_COOLDOWN_MS = 2600;
 const PETTING_STREAK_RESET_MS = 12000;
 const PETTING_STREAK_DEEP_BLUSH = 3;
 const BLUSH_DURATION_MS = 2600;
+const CLOCK_ALERT_SCENE_PADDING = 14;
 
 let bubbleTimer = null;
 let taskStatusTimer = null;
@@ -86,7 +98,13 @@ let characterManifest = null;
 let petScale = 1;
 let petTopOffset = null;
 let preferredBubblePlacement = 'above';
-let clockSummary = { timer: null, nextAlarm: null, alerts: [], hasEnabledAlarm: false };
+let clockSummary = {
+  timer: null,
+  nextAlarm: null,
+  alerts: [],
+  hasEnabledAlarm: false,
+  showClockAccessory: false,
+};
 let diySpec = null;
 let accessorySpec = null;
 let accessoryCatalog = [];
@@ -94,12 +112,23 @@ let accessoryCatalog = [];
 // the borrowed expression so the saved one can come back afterwards.
 let moodExpressionId = null;
 let moodExpressionTimer = null;
-const chatInviteIntent = createChatInviteIntent();
+const petDialogueEnabled = !isAlertSurface
+  && typeof window.petAPI.openChat === 'function'
+  && typeof window.petAPI.onChatInvite === 'function'
+  && typeof window.petAPI.onDialogueReaction === 'function';
+const chatInviteIntent = petDialogueEnabled ? createChatInviteIntent() : null;
 let renderedLookSignature = null; // the specs the SVG currently in the DOM was built from
 let visualBoundsFrame = null;
 let lastReportedVisualTopOverflow = null;
 let uiLocale = uiI18n.DEFAULT_LOCALE;
 let performancePanelEnabled = false;
+let performancePanelSide = 'left';
+let performancePanelVerticalPosition = 0.5;
+let performancePanelDistance = 6;
+let sceneLayoutState = null;
+let sceneLayoutFrame = null;
+let lastReportedSceneAlertBounds = undefined;
+let renderedClockPropId = null;
 const rendererAsyncGuard = createAsyncGuard({
   reportError({ error, label, shouldNotify, userMessage }) {
     console.error(`Renderer failed to ${label}`, error);
@@ -117,6 +146,131 @@ function applyPetLayout(layout = {}) {
     preferredBubblePlacement = layout.bubblePlacement;
     applyEffectiveBubblePlacement();
   }
+  positionPerformancePanel();
+}
+
+function readSceneElementSize(element) {
+  const bounds = typeof element.getBoundingClientRect === 'function'
+    ? element.getBoundingClientRect()
+    : null;
+  const width = Math.ceil(Math.max(Number(bounds?.width) || 0, Number(element.offsetWidth) || 0));
+  const height = Math.ceil(Math.max(Number(bounds?.height) || 0, Number(element.offsetHeight) || 0));
+  return width > 0 && height > 0 ? { width, height } : null;
+}
+
+function setSceneElementRect(element, rect) {
+  if (!rect) return;
+  element.style.setProperty('--scene-left', `${Math.round(rect.x)}px`);
+  element.style.setProperty('--scene-top', `${Math.round(rect.y)}px`);
+}
+
+function setSceneElementBounds(element, rect) {
+  setSceneElementRect(element, rect);
+  if (!rect) return;
+  element.style.setProperty('--scene-width', `${rect.width}px`);
+  element.style.setProperty('--scene-height', `${rect.height}px`);
+}
+
+function reportSceneAlertBounds(rect) {
+  const normalized = rect ? {
+    x: Math.round(rect.x),
+    y: Math.round(rect.y),
+    width: Math.round(rect.width),
+    height: Math.round(rect.height),
+  } : null;
+  const signature = normalized ? JSON.stringify(normalized) : 'hidden';
+  if (signature === lastReportedSceneAlertBounds) return;
+  lastReportedSceneAlertBounds = signature;
+  window.petAPI.reportSceneAlertBounds(normalized);
+}
+
+function renderSceneLayout() {
+  sceneLayoutFrame = null;
+  if (!isSceneSurface || !sceneLayoutState) return;
+  try {
+    const clockAlertContentSize = clockAlert.dataset.visible === 'true'
+      ? readSceneElementSize(clockAlert)
+      : null;
+    const layout = layoutPetScene({
+      canvas: sceneLayoutState.canvas,
+      characterBounds: sceneLayoutState.characterBounds,
+      clockPropRect: alarmPropVisible ? sceneLayoutState.clockPropBounds : null,
+      timerSize: clockDisplay.dataset.visible === 'true' ? readSceneElementSize(clockDisplay) : null,
+      clockAlertSize: clockAlertContentSize
+        ? {
+          width: clockAlertContentSize.width + CLOCK_ALERT_SCENE_PADDING * 2,
+          height: clockAlertContentSize.height + CLOCK_ALERT_SCENE_PADDING * 2,
+        }
+        : null,
+      taskSize: taskBubble.dataset.visible === 'true' ? readSceneElementSize(taskBubble) : null,
+      speechSize: bubble.dataset.visible === 'true' ? readSceneElementSize(bubble) : null,
+      completionSize: completionEffect.dataset.visible === 'true'
+        ? readSceneElementSize(completionEffect)
+        : null,
+      performanceSize: performancePanel.dataset.visible === 'true'
+        ? readSceneElementSize(performancePanel)
+        : null,
+      performanceSide: performancePanelSide,
+      performanceVerticalPosition: performancePanelVerticalPosition,
+      performanceDistance: performancePanelDistance,
+    });
+    setSceneElementRect(clockDisplay, layout.timerRect);
+    setSceneElementRect(clockAlert, layout.clockAlertRect);
+    setSceneElementBounds(clockProp, layout.clockPropRect);
+    setSceneElementRect(taskBubble, layout.taskRect);
+    setSceneElementRect(bubble, layout.speechRect);
+    setSceneElementRect(performancePanel, layout.performanceRect);
+    reportSceneAlertBounds(layout.clockAlertRect);
+    if (layout.completionRect) {
+      completionEffect.style.setProperty(
+        '--scene-effect-left',
+        `${Math.round(layout.completionRect.x + layout.completionRect.width / 2)}px`,
+      );
+      completionEffect.style.setProperty('--scene-effect-top', `${Math.round(layout.completionRect.y)}px`);
+    }
+  } catch (error) {
+    console.error('Renderer failed to lay out the pet scene', error);
+  }
+}
+
+function scheduleSceneLayout() {
+  if (!isSceneSurface || !sceneLayoutState || sceneLayoutFrame !== null) return;
+  const scheduleFrame = typeof requestAnimationFrame === 'function'
+    ? requestAnimationFrame
+    : (callback) => setTimeout(callback, 0);
+  sceneLayoutFrame = scheduleFrame(renderSceneLayout);
+}
+
+function applySceneLayout(layout = {}) {
+  if (!isSceneSurface) return;
+  const canvas = layout.canvas;
+  const characterBounds = layout.characterBounds;
+  if (!canvas || !characterBounds) return;
+  sceneLayoutState = { canvas, characterBounds, clockPropBounds: layout.clockPropBounds || null };
+  renderClockProp();
+  scheduleSceneLayout();
+}
+
+function applySceneConfig(config = {}) {
+  uiLocale = uiI18n.applyDocument(document, config.uiLocale);
+  performancePanelEnabled = config.performancePanelEnabled === true;
+  performancePanelSide = config.performancePanelSide === 'right' ? 'right' : 'left';
+  performancePanelVerticalPosition = Number.isFinite(Number(config.performancePanelVerticalPosition))
+    ? Math.min(1, Math.max(0, Number(config.performancePanelVerticalPosition)))
+    : 0.5;
+  performancePanelDistance = Number.isFinite(Number(config.performancePanelDistance))
+    ? Math.min(28, Math.max(2, Number(config.performancePanelDistance)))
+    : 6;
+  if (config.accessories !== undefined) accessorySpec = config.accessories;
+  if (!performancePanelEnabled) performancePanel.dataset.visible = 'false';
+  renderClockProp();
+  scheduleSceneLayout();
+  renderClockState(clockSummary);
+}
+
+function applyAlertConfig(config = {}) {
+  uiLocale = uiI18n.applyDocument(document, config.uiLocale);
+  renderClockState(clockSummary);
 }
 
 function applyEffectiveBubblePlacement() {
@@ -141,38 +295,62 @@ function updateClockCountdown() {
   clockDisplayTime.textContent = formatClockDuration(remainingMs);
 }
 
+function selectedClockAccessory() {
+  const spec = normalizeAccessories(accessorySpec);
+  const accessoryId = spec.equipped.clock || 'alarm-clock';
+  return accessoryCatalog.find((item) => item.id === accessoryId && item.slot === 'clock') || null;
+}
+
+function renderClockProp() {
+  if (!isSceneSurface || !clockProp) return;
+  const accessory = selectedClockAccessory();
+  const visible = Boolean(alarmPropVisible && sceneLayoutState?.clockPropBounds && accessory);
+  if (accessory && renderedClockPropId !== accessory.id) {
+    clockProp.innerHTML = sanitizeSvg(accessory.svg);
+    renderedClockPropId = accessory.id;
+  }
+  clockProp.dataset.visible = String(visible);
+  scheduleSceneLayout();
+}
+
+function renderAlarmPropTarget() {
+  if (isSceneSurface) renderClockProp();
+  else renderAccessories();
+}
+
 function updateAlarmProp() {
-  const nextVisible = clockSummary.hasEnabledAlarm
-    || clockSummary.alerts.some((alert) => alert.sourceType === 'alarm');
+  if (!isSceneSurface && !isCombinedSurface) return;
+  const target = isSceneSurface ? clockProp : pet;
+  const nextVisible = clockSummary.showClockAccessory === true;
   if (!alarmPropInitialized) {
     alarmPropInitialized = true;
     alarmPropTargetVisible = nextVisible;
     alarmPropVisible = nextVisible;
-    renderAccessories();
+    renderAlarmPropTarget();
     return;
   }
   if (nextVisible === alarmPropTargetVisible) return;
   alarmPropTargetVisible = nextVisible;
   clearTimeout(alarmPropMotionTimer);
   clearTimeout(alarmPropExitTimer);
-  pet.classList.remove('alarm-clock-entering', 'alarm-clock-exiting');
+  target.classList.remove('alarm-clock-entering', 'alarm-clock-exiting');
 
   if (nextVisible) {
     alarmPropVisible = true;
-    renderAccessories();
-    void pet.offsetWidth;
-    pet.classList.add('alarm-clock-entering');
+    renderAlarmPropTarget();
+    void target.offsetWidth;
+    target.classList.add('alarm-clock-entering');
     alarmPropMotionTimer = setTimeout(() => {
-      pet.classList.remove('alarm-clock-entering');
+      target.classList.remove('alarm-clock-entering');
     }, 560);
     return;
   }
 
-  pet.classList.add('alarm-clock-exiting');
+  target.classList.add('alarm-clock-exiting');
   alarmPropExitTimer = setTimeout(() => {
     alarmPropVisible = false;
-    pet.classList.remove('alarm-clock-exiting');
-    renderAccessories();
+    target.classList.remove('alarm-clock-exiting');
+    renderAlarmPropTarget();
   }, 460);
 }
 
@@ -182,42 +360,53 @@ function renderClockState(summary = {}) {
     nextAlarm: summary.nextAlarm || null,
     alerts: Array.isArray(summary.alerts) ? summary.alerts : [],
     hasEnabledAlarm: Boolean(summary.hasEnabledAlarm),
+    showClockAccessory: Boolean(summary.showClockAccessory),
   };
-  const timerAlert = clockSummary.alerts.find((alert) => alert.sourceType === 'timer');
-  const showDisplay = Boolean(clockSummary.timer || timerAlert);
-  document.body.classList.toggle('has-clock-display', showDisplay);
-  clockDisplay.dataset.visible = String(showDisplay);
-  if (clockSummary.timer) {
-    clockDisplayLabel.textContent = clockSummary.timer.label || (
-      clockSummary.timer.state === 'paused' ? 'PAUSED' : 'TIMER'
-    );
-    updateClockCountdown();
-  } else if (timerAlert) {
-    clockDisplayLabel.textContent = timerAlert.label || 'TIMER';
-    clockDisplayTime.textContent = '00:00';
-  }
-
-  const alert = clockSummary.alerts[0];
   document.body.classList.toggle(
     'clock-alarm-ringing',
     clockSummary.alerts.some((item) => item.sourceType === 'alarm'),
   );
-  document.body.classList.toggle('has-clock-alert', Boolean(alert));
-  clockAlert.dataset.visible = String(Boolean(alert));
-  if (alert) {
-    clockAlertKind.textContent = alert.sourceType === 'alarm'
-      ? uiI18n.t(uiLocale, '闹钟到了')
-      : uiI18n.t(uiLocale, '计时结束');
-    clockAlertTitle.textContent = alert.label || uiI18n.t(uiLocale, '时间到了');
-    clockAlertSnooze.dataset.alertId = alert.id;
-    clockAlertDismiss.dataset.alertId = alert.id;
-  } else {
-    delete clockAlertSnooze.dataset.alertId;
-    delete clockAlertDismiss.dataset.alertId;
+  if (isSceneSurface || isCombinedSurface) {
+    const timerAlert = clockSummary.alerts.find((alert) => alert.sourceType === 'timer');
+    const showDisplay = Boolean(clockSummary.timer || timerAlert);
+    document.body.classList.toggle('has-clock-display', showDisplay);
+    clockDisplay.dataset.visible = String(showDisplay);
+    if (clockSummary.timer) {
+      clockDisplayLabel.textContent = clockSummary.timer.label || (
+        clockSummary.timer.state === 'paused' ? 'PAUSED' : 'TIMER'
+      );
+      updateClockCountdown();
+    } else if (timerAlert) {
+      clockDisplayLabel.textContent = timerAlert.label || 'TIMER';
+      clockDisplayTime.textContent = '00:00';
+    }
+
   }
-  applyEffectiveBubblePlacement();
-  updateAlarmProp();
-  scheduleVisualBoundsMeasurement();
+
+  if (isSceneSurface || isAlertSurface || isCombinedSurface) {
+    const alert = clockSummary.alerts[0];
+    document.body.classList.toggle('has-clock-alert', Boolean(alert));
+    clockAlert.dataset.visible = String(Boolean(alert));
+    if (alert) {
+      clockAlertKind.textContent = alert.sourceType === 'alarm'
+        ? uiI18n.t(uiLocale, '闹钟到了')
+        : uiI18n.t(uiLocale, '计时结束');
+      clockAlertTitle.textContent = alert.label || uiI18n.t(uiLocale, '时间到了');
+      clockAlertSnooze.dataset.alertId = alert.id;
+      clockAlertDismiss.dataset.alertId = alert.id;
+    } else {
+      delete clockAlertSnooze.dataset.alertId;
+      delete clockAlertDismiss.dataset.alertId;
+    }
+    if (isSceneSurface || isCombinedSurface) {
+      applyEffectiveBubblePlacement();
+      scheduleSceneLayout();
+    }
+  }
+  if (isSceneSurface || isCombinedSurface) {
+    updateAlarmProp();
+    if (isCombinedSurface) scheduleVisualBoundsMeasurement();
+  }
 }
 
 // Both the DIY spec and the equipped accessories change the SVG structurally,
@@ -227,8 +416,17 @@ function lookSignature() {
 }
 
 function applyPetConfig(config = {}) {
+  if (isSceneSurface) return applySceneConfig(config);
+  if (isAlertSurface) return applyAlertConfig(config);
   uiLocale = uiI18n.applyDocument(document, config.uiLocale);
   performancePanelEnabled = config.performancePanelEnabled === true;
+  performancePanelSide = config.performancePanelSide === 'right' ? 'right' : 'left';
+  performancePanelVerticalPosition = Number.isFinite(Number(config.performancePanelVerticalPosition))
+    ? Math.min(1, Math.max(0, Number(config.performancePanelVerticalPosition)))
+    : 0.5;
+  performancePanelDistance = Number.isFinite(Number(config.performancePanelDistance))
+    ? Math.min(28, Math.max(2, Number(config.performancePanelDistance)))
+    : 6;
   performancePanel.dataset.visible = String(performancePanelEnabled);
   const nextScale = Number(config.scale);
   petScale = Number.isFinite(nextScale) ? Math.min(1.5, Math.max(0.65, nextScale)) : 1;
@@ -248,7 +446,31 @@ function applyPetConfig(config = {}) {
   pet.style.width = `${width}px`;
   pet.style.height = `${height}px`;
   document.documentElement.style.setProperty('--pet-height', `${height}px`);
+  positionPerformancePanel();
   scheduleVisualBoundsMeasurement();
+}
+
+function positionPerformancePanel() {
+  if (isSceneSurface) {
+    scheduleSceneLayout();
+    return;
+  }
+  if (!characterManifest) return;
+  const petWidth = characterManifest.size.width * petScale;
+  const petHeight = characterManifest.size.height * petScale;
+  const panelHeight = performancePanel.offsetHeight || 40;
+  const top = (Number.isFinite(petTopOffset) ? petTopOffset : 0)
+    + Math.max(0, petHeight - panelHeight) * performancePanelVerticalPosition;
+  const horizontalOffset = petWidth / 2 + performancePanelDistance;
+  performancePanel.style.setProperty('--performance-panel-top', `${top}px`);
+  performancePanel.style.setProperty(
+    '--performance-panel-left',
+    `calc(50% ${performancePanelSide === 'left' ? '-' : '+'} ${horizontalOffset}px)`,
+  );
+  performancePanel.style.setProperty(
+    '--performance-panel-shift-x',
+    performancePanelSide === 'left' ? '-100%' : '0%',
+  );
 }
 
 function formatPerformancePercent(value) {
@@ -259,12 +481,14 @@ function formatPerformancePercent(value) {
 function renderPerformanceSample(sample) {
   if (!performancePanelEnabled || !sample) {
     performancePanel.dataset.visible = 'false';
+    scheduleSceneLayout();
     return;
   }
   performanceSystem.textContent = `CPU ${formatPerformancePercent(sample.systemCpuPercent)} · RAM ${formatPerformancePercent(sample.systemMemoryPercent)}`;
   const memoryMb = Number(sample.appMemoryMb);
-  performanceApp.textContent = `${uiLocale === 'en' ? 'Pet' : '水滴鱼'} ${Number.isFinite(memoryMb) ? Math.round(Math.max(0, memoryMb)) : '--'} MB`;
+  performanceApp.textContent = `${uiLocale === 'en' ? 'Pet' : '水滴鱼'} CPU ${formatPerformancePercent(sample.appCpuPercent)} · RAM ${formatPerformancePercent(sample.appMemoryPercent)} · ${Number.isFinite(memoryMb) ? Math.round(Math.max(0, memoryMb)) : '--'} MB`;
   performancePanel.dataset.visible = 'true';
+  scheduleSceneLayout();
 }
 
 function sanitizeSvg(svgText) {
@@ -284,7 +508,9 @@ function sanitizeSvg(svgText) {
 // saved one while a line is being spoken.
 function accessorySpecWithMood() {
   let spec = normalizeAccessories(accessorySpec);
-  if (alarmPropVisible) spec = withAccessoryEquipped(spec, 'clock', 'alarm-clock');
+  const selectedClock = spec.equipped.clock || 'alarm-clock';
+  spec = withAccessoryEquipped(spec, 'clock', null);
+  if (alarmPropVisible) spec = withAccessoryEquipped(spec, 'clock', selectedClock);
   if (moodExpressionId) spec.equipped.face = moodExpressionId;
   return spec;
 }
@@ -297,6 +523,7 @@ function renderAccessories() {
 }
 
 function scheduleVisualBoundsMeasurement() {
+  if (isSceneSurface || isAlertSurface) return;
   if (visualBoundsFrame !== null) {
     if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(visualBoundsFrame);
     else clearTimeout(visualBoundsFrame);
@@ -402,6 +629,17 @@ async function installCharacterPack() {
   applyCharacterPack(await window.petAPI.getCharacterPack());
 }
 
+function applySceneCharacterPack(pack) {
+  characterManifest = pack.manifest;
+  accessoryCatalog = Array.isArray(pack.accessories) ? pack.accessories : [];
+  renderedClockPropId = null;
+  renderClockProp();
+}
+
+async function installSceneCharacterPack() {
+  applySceneCharacterPack(await window.petAPI.getCharacterPack());
+}
+
 function scheduleBlink(delayOverride) {
   clearTimeout(blinkTimer);
   const delay = Number.isFinite(delayOverride)
@@ -432,23 +670,29 @@ function scheduleBlink(delayOverride) {
 }
 
 function hideBubble() {
-  chatInviteIntent.invalidate();
+  chatInviteIntent?.invalidate();
   bubble.style.opacity = '0';
+  bubble.dataset.visible = 'false';
+  scheduleSceneLayout();
 }
 
 function showBubble(text, duration, options = {}) {
-  chatInviteIntent.invalidate();
+  chatInviteIntent?.invalidate();
   bubble.textContent = text;
   bubble.style.opacity = '1';
+  bubble.dataset.visible = 'true';
+  scheduleSceneLayout();
   clearTimeout(bubbleTimer);
-  if (options.chatInvite) chatInviteIntent.activate(duration);
+  if (options.chatInvite) chatInviteIntent?.activate(duration);
   bubbleTimer = setTimeout(() => {
     hideBubble();
   }, duration);
 }
 
 function setDirection(dir) {
-  pet.style.setProperty('--dir', dir >= 0 ? 1 : -1);
+  const normalized = dir >= 0 ? 1 : -1;
+  pet.style.setProperty('--dir', normalized);
+  clockProp.style.setProperty('--dir', normalized);
 }
 
 function applyAgentState(state) {
@@ -544,6 +788,7 @@ function renderTaskCarousel() {
     for (const card of taskCardNodes.values()) card.remove();
     taskCardNodes.clear();
     currentTaskKey = null;
+    scheduleSceneLayout();
     return;
   }
 
@@ -581,6 +826,7 @@ function renderTaskCarousel() {
       : `${front.title}：${stateLabel}${layout.total > 1 ? `，第 ${layout.position} 个，共 ${layout.total} 个任务` : ''}`,
   );
   document.body.classList.add('has-task-bubble');
+  scheduleSceneLayout();
 
   if (taskCarouselItems.length > 1 && !isTerminalTaskState(front.state)) {
     taskRotationTimer = setTimeout(() => {
@@ -640,18 +886,23 @@ function triggerSpeechAction(action) {
 }
 
 function triggerPetEffect(effect = {}) {
-  if (effect.type !== 'task-completed') return;
-  triggerSpeechAction('success');
-  clearTimeout(completionEffectTimer);
-  completionEffect.classList.remove('is-all');
-  completionEffect.dataset.visible = 'false';
-  void completionEffect.offsetWidth;
-  completionEffect.classList.toggle('is-all', effect.all === true);
-  completionEffect.dataset.visible = 'true';
-  completionEffectTimer = setTimeout(() => {
-    completionEffect.dataset.visible = 'false';
+  if (effect.type !== 'task-completed' && effect.type !== 'clock-completed') return;
+  if (isPetSurface || isCombinedSurface) triggerSpeechAction('success');
+  if (isSceneSurface || isCombinedSurface) {
+    clearTimeout(completionEffectTimer);
     completionEffect.classList.remove('is-all');
-  }, effect.all === true ? 2000 : 1400);
+    completionEffect.dataset.visible = 'false';
+    void completionEffect.offsetWidth;
+    const isAllTasks = effect.type === 'task-completed' && effect.all === true;
+    completionEffect.classList.toggle('is-all', isAllTasks);
+    completionEffect.dataset.visible = 'true';
+    scheduleSceneLayout();
+    completionEffectTimer = setTimeout(() => {
+      completionEffect.dataset.visible = 'false';
+      completionEffect.classList.remove('is-all');
+      scheduleSceneLayout();
+    }, isAllTasks ? 2000 : 1400);
+  }
 }
 
 function triggerPetAction(message = {}) {
@@ -742,9 +993,14 @@ function detectPetting(dx) {
 }
 
 function applyHoverAt(x, y) {
+  // The scene stays permanently click-through, while the compact alert is a
+  // normal interactive window. Neither should depend on forwarded hover
+  // events from an ignored Windows BrowserWindow.
+  if (isSceneSurface || isAlertSurface) return;
   if (dragging) return;
   const el = document.elementFromPoint(x, y);
-  const hovering = !!(el && el.closest('#pet, #clock-alert'));
+  const hoverTarget = isPetSurface ? '#pet' : '#pet, #clock-alert';
+  const hovering = !!(el && el.closest(hoverTarget));
   window.petAPI.setIgnoreMouse(!hovering);
   if (hovering !== isHoveringPet) {
     isHoveringPet = hovering;
@@ -755,18 +1011,34 @@ function applyHoverAt(x, y) {
   }
 }
 
-window.petAPI.onDirection((dir) => setDirection(dir));
-window.petAPI.onSpeech((message) => {
-  showBubble(message.text, message.durationMs);
-  showMoodExpression(message.event, message.durationMs);
-  triggerSpeechAction(message.action);
+window.petAPI.onDirection((dir) => {
+  if (!isAlertSurface) setDirection(dir);
 });
-window.petAPI.onAgentState((state) => applyAgentState(state));
-window.petAPI.onTaskStatus((state) => renderTaskStatus(state));
+window.petAPI.onSpeech((message) => {
+  if (isSceneSurface || isCombinedSurface) showBubble(message.text, message.durationMs);
+  if (isPetSurface || isCombinedSurface) {
+    showMoodExpression(message.event, message.durationMs);
+    triggerSpeechAction(message.action);
+  }
+});
+window.petAPI.onAgentState((state) => {
+  if (isPetSurface || isCombinedSurface) applyAgentState(state);
+});
+window.petAPI.onTaskStatus((state) => {
+  if (isSceneSurface || isCombinedSurface) renderTaskStatus(state);
+});
 window.petAPI.onClockState((state) => renderClockState(state));
-window.petAPI.onPerformanceSample((sample) => renderPerformanceSample(sample));
-window.petAPI.onCharacterPack((pack) => applyCharacterPack(pack));
-window.petAPI.onPetLayout((layout) => applyPetLayout(layout));
+window.petAPI.onPerformanceSample((sample) => {
+  if (isSceneSurface || isCombinedSurface) renderPerformanceSample(sample);
+});
+window.petAPI.onCharacterPack((pack) => {
+  if (isSceneSurface) applySceneCharacterPack(pack);
+  else if (isPetSurface || isCombinedSurface) applyCharacterPack(pack);
+});
+window.petAPI.onPetLayout((layout) => {
+  if (isPetSurface || isCombinedSurface) applyPetLayout(layout);
+});
+window.petAPI.onSceneLayout((layout) => applySceneLayout(layout));
 window.petAPI.onPetConfig((config) => {
   void rendererAsyncGuard.run(
     'apply pet config',
@@ -774,39 +1046,82 @@ window.petAPI.onPetConfig((config) => {
     { userMessage: '形象設定沒有接上……' },
   );
 });
-window.petAPI.onDialogueReaction((reaction) => {
-  if (reaction.text) showBubble(reaction.text, reaction.durationMs);
-  wearMoodExpression(reaction.face, reaction.durationMs);
+if (petDialogueEnabled) {
+  window.petAPI.onDialogueReaction((reaction) => {
+    if (reaction.text) showBubble(reaction.text, reaction.durationMs);
+    wearMoodExpression(reaction.face, reaction.durationMs);
+  });
+  window.petAPI.onChatInvite((invite) => {
+    showBubble(invite.text, invite.durationMs, { chatInvite: true });
+    // A hopeful little face while it waits to be clicked.
+    wearMoodExpression('face-coy', invite.durationMs);
+  });
+}
+window.petAPI.onBump(() => {
+  if (isPetSurface || isCombinedSurface) triggerBump();
 });
-window.petAPI.onChatInvite((invite) => {
-  showBubble(invite.text, invite.durationMs, { chatInvite: true });
-  // A hopeful little face while it waits to be clicked.
-  wearMoodExpression('face-coy', invite.durationMs);
+window.petAPI.onPetAction((action) => {
+  if (isPetSurface || isCombinedSurface) triggerPetAction(action);
 });
-window.petAPI.onBump(() => triggerBump());
-window.petAPI.onPetAction((action) => triggerPetAction(action));
-window.petAPI.onPetEffect((effect) => triggerPetEffect(effect));
-void rendererAsyncGuard.run('bootstrap', () => bootstrapRenderer({
-  applyAgentState,
-  applyPetConfig,
-  guard: rendererAsyncGuard,
-  installCharacterPack,
-  petAPI: window.petAPI,
-  renderTaskStatus,
-}));
+window.petAPI.onPetEffect((effect) => {
+  if (isSceneSurface || isCombinedSurface) triggerPetEffect(effect);
+});
+if (isCombinedSurface) {
+  void rendererAsyncGuard.run('bootstrap', () => bootstrapRenderer({
+    applyAgentState,
+    applyPetConfig,
+    guard: rendererAsyncGuard,
+    installCharacterPack,
+    petAPI: window.petAPI,
+    renderTaskStatus,
+  }));
+} else if (isPetSurface) {
+  void rendererAsyncGuard.run('install character pack', installCharacterPack);
+  void rendererAsyncGuard.run(
+    'read agent state',
+    async () => applyAgentState(await window.petAPI.getAgentState()),
+  );
+  void rendererAsyncGuard.run(
+    'read pet config',
+    async () => applyPetConfig(await window.petAPI.getPetConfig()),
+  );
+} else if (isSceneSurface) {
+  void rendererAsyncGuard.run('install scene character pack', installSceneCharacterPack);
+  void rendererAsyncGuard.run(
+    'read pet config',
+    async () => applySceneConfig(await window.petAPI.getPetConfig()),
+  );
+  void rendererAsyncGuard.run(
+    'read task status',
+    async () => renderTaskStatus(await window.petAPI.getTaskStatus()),
+  );
+} else {
+  void rendererAsyncGuard.run(
+    'read alert config',
+    async () => applyAlertConfig(await window.petAPI.getPetConfig()),
+  );
+}
 void rendererAsyncGuard.run(
   'read clock state',
   async () => renderClockState(await window.petAPI.getClockSummary()),
 );
-void rendererAsyncGuard.run(
-  'read performance sample',
-  async () => renderPerformanceSample(await window.petAPI.getPerformanceSample()),
-);
+if (isSceneSurface || isCombinedSurface) {
+  void rendererAsyncGuard.run(
+    'read performance sample',
+    async () => renderPerformanceSample(await window.petAPI.getPerformanceSample()),
+  );
+}
 // The window can move on its own (autonomous swimming, flinging) without the
 // cursor ever moving, so mousemove alone isn't enough to keep click-through
 // in sync - the main process calls this after every such move with the
 // cursor's position in this window's own coordinates.
 window.petAPI.onCheckHover((x, y) => applyHoverAt(x, y));
+
+if (isSceneSurface && typeof ResizeObserver === 'function') {
+  const sceneResizeObserver = new ResizeObserver(() => scheduleSceneLayout());
+  [bubble, taskBubble, clockAlert, clockDisplay, completionEffect, performancePanel]
+    .forEach((element) => sceneResizeObserver.observe(element));
+}
 
 clockAlertSnooze.addEventListener('click', () => {
   const id = clockAlertSnooze.dataset.alertId;
@@ -828,7 +1143,7 @@ clockAlertDismiss.addEventListener('click', () => {
   );
 });
 
-setInterval(updateClockCountdown, 1000);
+if (isSceneSurface || isCombinedSurface) setInterval(updateClockCountdown, 1000);
 
 pet.addEventListener('mousedown', (event) => {
   if (event.button !== 0) return;
@@ -852,7 +1167,7 @@ pet.addEventListener('click', () => {
 
   // If the fish just asked to chat, a click takes it up on the offer rather
   // than punching it.
-  if (chatInviteIntent.consume()) {
+  if (chatInviteIntent?.consume()) {
     clearTimeout(bubbleTimer);
     hideBubble();
     clearMoodExpression();
@@ -911,7 +1226,7 @@ document.addEventListener('mousemove', (event) => {
   // the pet blushes and says something. The blush is a local visual; the line
   // goes through the main process so it uses the phrase engine and language
   // pack like every other bit of speech.
-  if (isHoveringPet && event.movementX !== 0 && detectPetting(event.movementX)) {
+  if (!isSceneSurface && isHoveringPet && event.movementX !== 0 && detectPetting(event.movementX)) {
     const streak = advancePettingStreak();
     triggerBlush(streak);
     window.petAPI.petStroked(streak);

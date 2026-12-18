@@ -59,6 +59,26 @@ function calculatePetMetrics(size, scale, windowGeometry = {}) {
   });
 }
 
+function calculatePetHomePlacement(workArea, metrics) {
+  if (!isValidWorkArea(workArea)) throw new TypeError('pet home requires a valid work area');
+  const width = requireFinite(metrics?.width, 'pet width');
+  const height = requireFinite(metrics?.height, 'pet height');
+  const offsetX = requireFinite(metrics?.offsetX, 'pet horizontal offset');
+  const topOffset = requireFinite(metrics?.topMargin, 'pet top margin');
+  if (width <= 0 || height <= 0 || width > workArea.width || height > workArea.height) {
+    throw new RangeError('pet cannot fit inside its home work area');
+  }
+  const petLeft = workArea.x + (workArea.width - width) / 2;
+  const petTop = workArea.y + workArea.height - height;
+  return Object.freeze({
+    windowX: petLeft - offsetX,
+    windowY: petTop - topOffset,
+    topOffset,
+    petLeft,
+    petTop,
+  });
+}
+
 function calculateVerticalRoamPlacement(desiredPetTop, bounds, metrics) {
   const height = requireFinite(metrics?.height, 'pet height');
   const topMargin = requireFinite(metrics?.topMargin, 'pet top margin');
@@ -290,6 +310,7 @@ module.exports = {
   PET_SCALE_STEP,
   PET_WINDOW_HEIGHT,
   PET_WINDOW_WIDTH,
+  calculatePetHomePlacement,
   calculatePetMetrics,
   calculatePetRecoveryPlacement,
   calculateVerticalRoamPlacement,

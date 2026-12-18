@@ -66,6 +66,9 @@ function buildPerformanceSample({ previousCpuTimes, cpus, systemMemory, appMetri
       systemMemoryTotalMb: memory.totalKb / 1024,
       systemMemoryPercent: memory.percent,
       appMemoryMb: appSummary.memoryMb,
+      appMemoryPercent: memory.totalKb > 0
+        ? Math.min(100, (appSummary.memoryMb * 1024 / memory.totalKb) * 100)
+        : null,
       appCpuPercent: normalizeAppCpuPercent(appSummary.cpuPercent, cpuTimes.logicalProcessorCount),
       processes: appSummary.processes,
     },

@@ -8,6 +8,7 @@ const {
   createAsyncGuard,
   createChatInviteIntent,
 } = require('../src/core/renderer-runtime');
+const { layoutPetScene } = require('../src/core/pet-scene-layout');
 
 const rendererSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'renderer.js'), 'utf8');
 const indexSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'index.html'), 'utf8');
@@ -35,6 +36,10 @@ function element() {
     hidden: false,
     innerHTML: '',
     offsetWidth: 1,
+    offsetHeight: 1,
+    getBoundingClientRect() {
+      return { x: 0, y: 0, width: this.offsetWidth, height: this.offsetHeight };
+    },
     querySelector: () => null,
     querySelectorAll: () => [],
     remove() {},
@@ -64,7 +69,8 @@ function rejectingThenable(message) {
   };
 }
 
-function createRendererHarness() {
+function createRendererHarness(options = {}) {
+  const petDialogueEnabled = options.petDialogueEnabled !== false;
   const pet = element();
   const bubble = element();
   const taskBubble = element();
@@ -81,6 +87,7 @@ function createRendererHarness() {
     'performance-panel',
     'performance-system',
     'performance-app',
+    'clock-prop',
   ].map((id) => [id, element()]));
   const body = element();
   const svgRoot = { outerHTML: '<svg></svg>' };
@@ -94,6 +101,7 @@ function createRendererHarness() {
     config: rejectingThenable('config unavailable'),
   };
   let openChatCount = 0;
+  let chatInviteIntentCount = 0;
   let petClickedCount = 0;
   let clock = 1000;
   let getCharacterPack = () => new Promise(() => {});
@@ -121,20 +129,20 @@ function createRendererHarness() {
     },
     querySelectorAll: () => [],
   };
+  document.documentElement.dataset.petSurface = options.surface || 'combined';
 
   const callbackMethods = [
     'onAgentState',
     'onBump',
     'onCharacterPack',
-    'onChatInvite',
     'onCheckHover',
     'onClockState',
-    'onDialogueReaction',
     'onDirection',
     'onPetAction',
     'onPetEffect',
     'onPetConfig',
     'onPetLayout',
+    'onSceneLayout',
     'onPerformanceSample',
     'onSpeech',
     'onTaskStatus',
@@ -151,13 +159,11 @@ function createRendererHarness() {
     getPetConfig: () => bootstrapRejections.config,
     getPerformanceSample: () => Promise.resolve(null),
     getTaskStatus: () => bootstrapRejections.status,
-    openChat: () => {
-      openChatCount += 1;
-    },
     petClicked: () => {
       petClickedCount += 1;
     },
     reportVisualBounds() {},
+    reportSceneAlertBounds() {},
     dismissClockAlert: () => Promise.resolve({
       timer: null,
       nextAlarm: null,
@@ -171,7 +177,15 @@ function createRendererHarness() {
       hasEnabledAlarm: false,
     }),
     setPaused() {},
+    setHoverPaused() {},
+    setIgnoreMouse() {},
   };
+  if (petDialogueEnabled) {
+    callbackMethods.push('onChatInvite', 'onDialogueReaction');
+    petAPI.openChat = () => {
+      openChatCount += 1;
+    };
+  }
   for (const method of callbackMethods) {
     petAPI[method] = (callback) => {
       callbacks[method] = callback;
@@ -202,6 +216,7 @@ function createRendererHarness() {
     },
     expressionMoods: { pickExpression: () => null },
     Math,
+    petSceneLayout: { layoutPetScene },
     petVisualBounds: { calculateVisualTopOverflow: () => 0 },
     performance: { now: () => clock },
     Promise,
@@ -209,7 +224,10 @@ function createRendererHarness() {
     rendererRuntime: {
       bootstrapRenderer,
       createAsyncGuard,
-      createChatInviteIntent,
+      createChatInviteIntent(...args) {
+        chatInviteIntentCount += 1;
+        return createChatInviteIntent(...args);
+      },
     },
     setInterval() {
       timerId += 1;
@@ -227,7 +245,11 @@ function createRendererHarness() {
     uiI18n: {
       DEFAULT_LOCALE: 'zh-CN',
       applyDocument: (_document, locale) => (locale === 'en' ? 'en' : 'zh-CN'),
-      t: (_locale, key) => key,
+      t: (locale, key) => (locale === 'en' ? {
+        '闹钟到了': 'Alarm',
+        '计时结束': 'Timer done',
+        '时间到了': "Time's up",
+      }[key] || key : key),
     },
     window: { petAPI },
   };
@@ -244,6 +266,12 @@ function createRendererHarness() {
     get openChatCount() {
       return openChatCount;
     },
+    get chatInviteIntentCount() {
+      return chatInviteIntentCount;
+    },
+    getElementText(id) {
+      return clockElements[id]?.textContent;
+    },
     get petClickedCount() {
       return petClickedCount;
     },
@@ -254,6 +282,69 @@ function createRendererHarness() {
     },
   };
 }
+
+test('a local-only renderer starts without chat APIs and keeps normal pet clicks', async () => {
+  const harness = createRendererHarness({ petDialogueEnabled: false });
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(harness.chatInviteIntentCount, 0);
+  assert.equal('onChatInvite' in harness.callbacks, false);
+  assert.equal('onDialogueReaction' in harness.callbacks, false);
+  harness.clickPet();
+  assert.equal(harness.openChatCount, 0);
+  assert.equal(harness.petClickedCount, 1);
+});
+
+test('the Windows scene surface boots scene data without loading pet art or agent motion', async () => {
+  const harness = createRendererHarness({ petDialogueEnabled: false, surface: 'scene' });
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(harness.bootstrapRejections.config.handled, true);
+  assert.equal(harness.bootstrapRejections.status.handled, true);
+  assert.equal(harness.bootstrapRejections.agent.handled, false);
+  assert.equal(typeof harness.callbacks.onSceneLayout, 'function');
+  assert.doesNotThrow(() => harness.callbacks.onSceneLayout({
+    canvas: { x: 0, y: 0, width: 800, height: 600 },
+    characterBounds: { x: 340, y: 250, width: 120, height: 100 },
+  }));
+});
+
+test('the Windows pet surface boots motion and character state without fetching scene tasks', async () => {
+  const harness = createRendererHarness({ petDialogueEnabled: false, surface: 'pet' });
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(harness.bootstrapRejections.agent.handled, true);
+  assert.equal(harness.bootstrapRejections.config.handled, true);
+  assert.equal(harness.bootstrapRejections.status.handled, false);
+});
+
+test('the Windows alert surface boots only alert configuration and clock state', async () => {
+  const harness = createRendererHarness({ petDialogueEnabled: false, surface: 'alert' });
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(harness.bootstrapRejections.config.handled, true);
+  assert.equal(harness.bootstrapRejections.agent.handled, false);
+  assert.equal(harness.bootstrapRejections.status.handled, false);
+  assert.equal('onChatInvite' in harness.callbacks, false);
+});
+
+test('split scene configs reapply dynamic clock copy when locale arrives after clock state', async () => {
+  for (const surface of ['scene', 'alert']) {
+    const harness = createRendererHarness({ petDialogueEnabled: false, surface });
+    await new Promise((resolve) => setImmediate(resolve));
+
+    harness.callbacks.onClockState({
+      alerts: [{ id: 'alarm-1', sourceType: 'alarm', label: '' }],
+      showClockAccessory: true,
+    });
+    assert.equal(harness.getElementText('clock-alert-kind'), '闹钟到了');
+
+    harness.callbacks.onPetConfig({ uiLocale: 'en' });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(harness.getElementText('clock-alert-kind'), 'Alarm');
+    assert.equal(harness.getElementText('clock-alert-title'), "Time's up");
+  }
+});
 
 test('a non-invite bubble immediately invalidates the previous chat invitation', async () => {
   const harness = createRendererHarness();
@@ -269,12 +360,15 @@ test('a non-invite bubble immediately invalidates the previous chat invitation',
 
 test('the renderer runtime helper loads before the renderer entry point', () => {
   const helperIndex = indexSource.indexOf('core/renderer-runtime.js');
+  const sceneLayoutIndex = indexSource.indexOf('core/pet-scene-layout.js');
   const visualBoundsIndex = indexSource.indexOf('core/pet-visual-bounds.js');
   const rendererIndex = indexSource.indexOf('renderer.js');
   assert.ok(helperIndex >= 0);
   assert.ok(visualBoundsIndex >= 0);
+  assert.ok(sceneLayoutIndex >= 0);
   assert.ok(rendererIndex > helperIndex);
   assert.ok(rendererIndex > visualBoundsIndex);
+  assert.ok(rendererIndex > sceneLayoutIndex);
 });
 
 test('hiding an invitation bubble immediately invalidates its click intent', async () => {

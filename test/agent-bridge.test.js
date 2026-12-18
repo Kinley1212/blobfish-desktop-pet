@@ -7,12 +7,86 @@ const net = require('net');
 const os = require('os');
 const path = require('path');
 const { execFileSync, spawn } = require('child_process');
-const { AgentBridge, MAX_MESSAGE_BYTES } = require('../src/core/agent-bridge');
+const {
+  AgentBridge,
+  MAX_MESSAGE_BYTES,
+  resolveAgentEndpoint,
+} = require('../src/core/agent-bridge');
 const { readTaskLeases } = require('../src/core/task-lease-store');
 
 const senderPath = path.join(__dirname, '..', 'native', 'build', process.arch, 'blobfish-agent-event-sender');
+const windowsSenderPath = path.join(__dirname, '..', 'scripts', 'windows-agent-event-sender.ps1');
+const darwinOnlyTest = (name, fn) => test(name, { skip: process.platform !== 'darwin' }, fn);
+const windowsOnlyTest = (name, fn) => test(name, { skip: process.platform !== 'win32' }, fn);
 if (process.platform === 'darwin') {
   execFileSync(process.execPath, [path.join(__dirname, '..', 'scripts', 'build-agent-sender.js'), process.arch]);
+}
+
+function runWindowsSender(endpoint, input, { leaseDirectory, settingsPath }) {
+  return new Promise((resolve, reject) => {
+    let stderr = '';
+    let settled = false;
+    const child = spawn('powershell.exe', [
+      '-NoLogo',
+      '-NoProfile',
+      '-NonInteractive',
+      '-ExecutionPolicy',
+      'Bypass',
+      '-File',
+      windowsSenderPath,
+      '--provider',
+      'codex',
+      '--socket-path',
+      endpoint,
+    ], {
+      env: {
+        ...process.env,
+        BLOBFISH_SETTINGS: settingsPath,
+        BLOBFISH_TASK_LEASES: leaseDirectory,
+      },
+      stdio: ['pipe', 'ignore', 'pipe'],
+      windowsHide: true,
+    });
+    const finish = (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (error) reject(error);
+      else resolve();
+    };
+    const timer = setTimeout(() => {
+      child.kill();
+      finish(new Error('Windows sender exceeded its 10 second test deadline'));
+    }, 10_000);
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.once('error', finish);
+    child.stdin.once('error', finish);
+    child.once('close', (code, signal) => {
+      if (code === 0) finish();
+      else finish(new Error(`Windows sender exited ${code ?? signal}: ${stderr.trim()}`));
+    });
+    child.stdin.end(JSON.stringify(input));
+  });
+}
+
+function waitForEventCount(events, count, timeoutMs = 2_000) {
+  if (events.length >= count) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const deadline = Date.now() + timeoutMs;
+    const check = () => {
+      if (events.length >= count) {
+        resolve();
+        return;
+      }
+      if (Date.now() >= deadline) {
+        reject(new Error(`Expected ${count} named-pipe events, received ${events.length}`));
+        return;
+      }
+      setTimeout(check, 10);
+    };
+    check();
+  });
 }
 
 function runSender(socketPath, input, provider = 'codex') {
@@ -117,6 +191,26 @@ function writeLeaseFixture(directory, value, contents = JSON.stringify(value)) {
   return filePath;
 }
 
+test('maps a Windows user-data socket path to a stable local named pipe', () => {
+  const socketPath = 'C:\\Users\\Fish\\AppData\\Roaming\\blobfish-desktop-pet\\agent-events.sock';
+  const first = resolveAgentEndpoint(socketPath, { platform: 'win32' });
+  const second = resolveAgentEndpoint(socketPath.toUpperCase(), { platform: 'win32' });
+  assert.equal(first, second);
+  assert.match(first, /^\\\\\.\\pipe\\blobfish-agent-events-[0-9a-f]{24}$/);
+  assert.equal(resolveAgentEndpoint('/tmp/events.sock', { platform: 'darwin' }), '/tmp/events.sock');
+});
+
+test('accepts only constrained explicit Windows named pipe names', () => {
+  assert.equal(
+    resolveAgentEndpoint('\\\\.\\pipe\\blobfish-test_1', { platform: 'win32' }),
+    '\\\\.\\pipe\\blobfish-test_1',
+  );
+  assert.throws(
+    () => resolveAgentEndpoint('\\\\.\\pipe\\blobfish\\nested', { platform: 'win32' }),
+    /named pipe is invalid/,
+  );
+});
+
 function runPrune(leaseDirectory) {
   execFileSync(senderPath, ['--prune', '--lease-directory', leaseDirectory], {
     env: {
@@ -165,7 +259,7 @@ function startSenderBehindInputBarrier(socketPath, input, provider = 'codex') {
   });
 }
 
-test('accepts validated status-only events over a private Unix socket', async () => {
+test('accepts validated status-only events over the platform-local transport', async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'blobfish-bridge-'));
   const socketPath = path.join(directory, 'events.sock');
   const received = [];
@@ -173,9 +267,8 @@ test('accepts validated status-only events over a private Unix socket', async ()
   const bridge = new AgentBridge(socketPath, { onEvent: (event) => received.push(event), onError: (error) => errors.push(error) });
   try {
     await bridge.start();
-    assert.equal(fs.statSync(socketPath).mode & 0o777, 0o600);
     await new Promise((resolve, reject) => {
-      const socket = net.createConnection(socketPath, () => {
+      const socket = net.createConnection(bridge.endpoint, () => {
         socket.end(`${JSON.stringify({
           version: 1,
           provider: 'codex',
@@ -198,6 +291,19 @@ test('accepts validated status-only events over a private Unix socket', async ()
   }
 });
 
+darwinOnlyTest('creates the local Unix socket with private permissions', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'blobfish-bridge-permissions-'));
+  const socketPath = path.join(directory, 'events.sock');
+  const bridge = new AgentBridge(socketPath);
+  try {
+    await bridge.start();
+    assert.equal(fs.statSync(socketPath).mode & 0o777, 0o600);
+  } finally {
+    await bridge.stop();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test('accepts one complete validated tail frame when the client ends without a newline', async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'blobfish-bridge-tail-'));
   const socketPath = path.join(directory, 'events.sock');
@@ -210,7 +316,7 @@ test('accepts one complete validated tail frame when the client ends without a n
   try {
     await bridge.start();
     await new Promise((resolve, reject) => {
-      const socket = net.createConnection(socketPath, () => {
+      const socket = net.createConnection(bridge.endpoint, () => {
         socket.end(JSON.stringify({
           version: 1,
           provider: 'codex',
@@ -244,7 +350,7 @@ test('rejects an incomplete non-empty tail frame instead of treating it as an ev
   try {
     await bridge.start();
     await new Promise((resolve, reject) => {
-      const socket = net.createConnection(socketPath, () => socket.end('{"version":1'));
+      const socket = net.createConnection(bridge.endpoint, () => socket.end('{"version":1'));
       socket.on('close', resolve);
       socket.on('error', reject);
     });
@@ -266,7 +372,7 @@ test('closes an idle local client after the configured connection deadline', asy
   try {
     await bridge.start();
     socket = await new Promise((resolve, reject) => {
-      const client = net.createConnection(socketPath, () => resolve(client));
+      const client = net.createConnection(bridge.endpoint, () => resolve(client));
       client.once('error', reject);
     });
     socket.on('error', () => {});
@@ -291,7 +397,7 @@ test('stop destroys half-open clients and resolves promptly', async () => {
   try {
     await bridge.start();
     socket = await new Promise((resolve, reject) => {
-      const client = net.createConnection(socketPath, () => resolve(client));
+      const client = net.createConnection(bridge.endpoint, () => resolve(client));
       client.once('error', reject);
     });
     socket.on('error', () => {});
@@ -318,7 +424,7 @@ test('bounds total bytes accepted from each connection even across newline-delim
   try {
     await bridge.start();
     socket = await new Promise((resolve, reject) => {
-      const client = net.createConnection(socketPath, () => resolve(client));
+      const client = net.createConnection(bridge.endpoint, () => resolve(client));
       client.once('error', reject);
     });
     let closed = false;
@@ -376,7 +482,7 @@ test('rejects unsupported providers and oversized identifiers', async () => {
   try {
     await bridge.start();
     await new Promise((resolve) => {
-      const socket = net.createConnection(socketPath, () => {
+      const socket = net.createConnection(bridge.endpoint, () => {
         socket.end(`${JSON.stringify({ version: 1, provider: 'unknown', event: 'started', sessionId: 'x' })}\n`);
       });
       socket.on('close', resolve);
@@ -390,7 +496,161 @@ test('rejects unsupported providers and oversized identifiers', async () => {
   }
 });
 
-test('native Codex hook sender forwards only whitelisted lifecycle metadata without Node', async () => {
+windowsOnlyTest('Windows PowerShell sender reaches the named pipe and persists a recoverable lease', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'blobfish-windows-sender-'));
+  const socketPath = path.join(directory, 'agent-events.sock');
+  const settingsPath = path.join(directory, 'settings.json');
+  const leaseDirectory = path.join(directory, 'agent-task-leases');
+  const received = [];
+  const errors = [];
+  const bridge = new AgentBridge(socketPath, {
+    platform: 'win32',
+    onEvent: (event) => received.push(event),
+    onError: (error) => errors.push(error),
+  });
+  fs.writeFileSync(settingsPath, JSON.stringify({ privacy: { includeTaskTitles: true } }));
+  try {
+    await bridge.start();
+    await runWindowsSender(bridge.endpoint, {
+      hook_event_name: 'UserPromptSubmit',
+      session_id: 'windows-e2e-session',
+      turn_id: 'windows-e2e-turn',
+      prompt: '验证 Windows 任务链路',
+    }, { leaseDirectory, settingsPath });
+    await waitForEventCount(received, 1);
+
+    assert.deepEqual(errors, []);
+    assert.equal(received.length, 1);
+    assert.deepEqual(received[0], {
+      version: 1,
+      provider: 'codex',
+      event: 'started',
+      sessionId: 'windows-e2e-session',
+      turnId: 'windows-e2e-turn',
+      title: '验证 Windows 任务链路',
+      timestamp: received[0].timestamp,
+    });
+
+    const records = readTaskLeases(leaseDirectory);
+    assert.equal(records.length, 1);
+    assert.equal(records[0].event.provider, 'codex');
+    assert.equal(records[0].event.event, 'started');
+    assert.equal(records[0].event.sessionId, 'windows-e2e-session');
+    assert.equal(records[0].event.turnId, 'windows-e2e-turn');
+    assert.equal(records[0].event.title, '验证 Windows 任务链路');
+    assert.equal(records[0].event.startedAt, records[0].event.timestamp);
+  } finally {
+    await bridge.stop();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+windowsOnlyTest('Windows sender lease state rejects stale generations and terminal resurrection', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'blobfish-windows-sender-state-'));
+  const socketPath = path.join(directory, 'agent-events.sock');
+  const settingsPath = path.join(directory, 'settings.json');
+  const leaseDirectory = path.join(directory, 'agent-task-leases');
+  const received = [];
+  const errors = [];
+  const bridge = new AgentBridge(socketPath, {
+    platform: 'win32',
+    onEvent: (event) => received.push(event),
+    onError: (error) => errors.push(error),
+  });
+  fs.writeFileSync(settingsPath, JSON.stringify({ privacy: { includeTaskTitles: true } }));
+  const send = (input) => runWindowsSender(bridge.endpoint, input, { leaseDirectory, settingsPath });
+  const currentLease = (sessionId) => readTaskLeases(leaseDirectory)
+    .find((record) => record.event.sessionId === sessionId)?.event;
+
+  try {
+    await bridge.start();
+
+    await send({
+      hook_event_name: 'PostToolUse',
+      session_id: 'windows-orphan-session',
+      turn_id: 'windows-orphan-turn',
+    });
+    await waitForEventCount(received, 1);
+    assert.equal(received[0].event, 'running');
+    assert.equal(currentLease('windows-orphan-session'), undefined);
+
+    await send({
+      hook_event_name: 'UserPromptSubmit',
+      session_id: 'windows-state-session',
+      turn_id: 'windows-turn-1',
+      prompt: '第一个 Windows 任务',
+    });
+    await waitForEventCount(received, 2);
+    assert.equal(currentLease('windows-state-session').title, '第一个 Windows 任务');
+
+    await send({
+      hook_event_name: 'PostToolUse',
+      session_id: 'windows-state-session',
+      turn_id: 'windows-turn-1',
+    });
+    await waitForEventCount(received, 3);
+    let lease = currentLease('windows-state-session');
+    assert.equal(lease.event, 'running');
+    assert.equal(lease.turnId, 'windows-turn-1');
+    assert.equal(lease.title, '第一个 Windows 任务');
+
+    await send({
+      hook_event_name: 'UserPromptSubmit',
+      session_id: 'windows-state-session',
+      turn_id: 'windows-turn-2',
+      prompt: '第二个 Windows 任务',
+    });
+    await waitForEventCount(received, 4);
+    lease = currentLease('windows-state-session');
+    assert.equal(lease.event, 'started');
+    assert.equal(lease.turnId, 'windows-turn-2');
+    assert.equal(lease.title, '第二个 Windows 任务');
+
+    await send({
+      hook_event_name: 'PostToolUse',
+      session_id: 'windows-state-session',
+      turn_id: 'windows-turn-1',
+    });
+    await send({
+      hook_event_name: 'Stop',
+      session_id: 'windows-state-session',
+      turn_id: 'windows-turn-1',
+    });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(received.length, 4);
+    lease = currentLease('windows-state-session');
+    assert.equal(lease.event, 'started');
+    assert.equal(lease.turnId, 'windows-turn-2');
+
+    await send({
+      hook_event_name: 'Stop',
+      session_id: 'windows-state-session',
+      turn_id: 'windows-turn-2',
+    });
+    await waitForEventCount(received, 5);
+    lease = currentLease('windows-state-session');
+    assert.equal(lease.event, 'ended');
+    assert.equal(lease.turnId, 'windows-turn-2');
+    assert.equal(lease.title, null);
+
+    await send({
+      hook_event_name: 'PostToolUse',
+      session_id: 'windows-state-session',
+      turn_id: 'windows-turn-2',
+    });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(received.length, 5);
+    lease = currentLease('windows-state-session');
+    assert.equal(lease.event, 'ended');
+    assert.equal(lease.title, null);
+    assert.deepEqual(errors, []);
+  } finally {
+    await bridge.stop();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+darwinOnlyTest('native Codex hook sender forwards only whitelisted lifecycle metadata without Node', async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'blobfish-hook-'));
   const socketPath = path.join(directory, 'events.sock');
   const received = [];
@@ -432,7 +692,7 @@ test('native Codex hook sender forwards only whitelisted lifecycle metadata with
   }
 });
 
-test('native Codex hook sender keeps titles private unless the user opts in', async () => {
+darwinOnlyTest('native Codex hook sender keeps titles private unless the user opts in', async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'blobfish-hook-private-'));
   const socketPath = path.join(directory, 'events.sock');
   const received = [];
@@ -453,7 +713,7 @@ test('native Codex hook sender keeps titles private unless the user opts in', as
   }
 });
 
-test('native hook sender writes a private atomic lease while the pet is offline', async () => {
+darwinOnlyTest('native hook sender writes a private atomic lease while the pet is offline', async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'blobfish-hook-lease-'));
   const socketPath = path.join(directory, 'missing.sock');
   const leaseDirectory = path.join(directory, 'agent-task-leases');
@@ -487,7 +747,7 @@ test('native hook sender writes a private atomic lease while the pet is offline'
   }
 });
 
-test('native hook sender preserves an active snapshot and leaves a short terminal tombstone', async () => {
+darwinOnlyTest('native hook sender preserves an active snapshot and leaves a short terminal tombstone', async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'blobfish-hook-tombstone-'));
   const socketPath = path.join(directory, 'missing.sock');
   const settingsPath = path.join(directory, 'settings.json');
@@ -528,7 +788,7 @@ test('native hook sender preserves an active snapshot and leaves a short termina
   }
 });
 
-test('native Claude hook sender uses the official prompt_id as the turn generation', async () => {
+darwinOnlyTest('native Claude hook sender uses the official prompt_id as the turn generation', async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'blobfish-hook-turn-'));
   const socketPath = path.join(directory, 'events.sock');
   const received = [];
@@ -564,7 +824,7 @@ test('native Claude hook sender uses the official prompt_id as the turn generati
   }
 });
 
-test('legacy Claude hooks without prompt_id never guess which synthetic turn to finish', async () => {
+darwinOnlyTest('legacy Claude hooks without prompt_id never guess which synthetic turn to finish', async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'blobfish-hook-legacy-turn-'));
   const socketPath = path.join(directory, 'events.sock');
   const leaseDirectory = path.join(directory, 'agent-task-leases');
@@ -600,7 +860,7 @@ test('legacy Claude hooks without prompt_id never guess which synthetic turn to 
   }
 });
 
-test('late Claude events from an old prompt cannot overwrite a newer started generation', async () => {
+darwinOnlyTest('late Claude events from an old prompt cannot overwrite a newer started generation', async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'blobfish-hook-generation-race-'));
   const socketPath = path.join(directory, 'missing.sock');
   const leaseDirectory = path.join(directory, 'agent-task-leases');
@@ -644,7 +904,7 @@ test('late Claude events from an old prompt cannot overwrite a newer started gen
   }
 });
 
-test('a mismatched stale turn is rejected instead of using socket-only fallback', async () => {
+darwinOnlyTest('a mismatched stale turn is rejected instead of using socket-only fallback', async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'blobfish-hook-stale-delivery-'));
   const socketPath = path.join(directory, 'events.sock');
   const received = [];
@@ -673,7 +933,7 @@ test('a mismatched stale turn is rejected instead of using socket-only fallback'
   }
 });
 
-test('a delayed older start cannot replace a newer committed generation', async () => {
+darwinOnlyTest('a delayed older start cannot replace a newer committed generation', async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'blobfish-hook-start-race-'));
   const socketPath = path.join(directory, 'missing.sock');
   const leaseDirectory = path.join(directory, 'agent-task-leases');
@@ -704,7 +964,7 @@ test('a delayed older start cannot replace a newer committed generation', async 
   }
 });
 
-test('a delayed start cannot resurrect its turn after the terminal event committed first', async () => {
+darwinOnlyTest('a delayed start cannot resurrect its turn after the terminal event committed first', async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'blobfish-hook-terminal-race-'));
   const socketPath = path.join(directory, 'missing.sock');
   const leaseDirectory = path.join(directory, 'agent-task-leases');
@@ -733,7 +993,7 @@ test('a delayed start cannot resurrect its turn after the terminal event committ
   }
 });
 
-test('a started lease from another boot falls back to wall time instead of stale monotonic time', async () => {
+darwinOnlyTest('a started lease from another boot falls back to wall time instead of stale monotonic time', async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'blobfish-hook-cross-boot-'));
   const socketPath = path.join(directory, 'missing.sock');
   const leaseDirectory = path.join(directory, 'agent-task-leases');
@@ -770,7 +1030,7 @@ test('a started lease from another boot falls back to wall time instead of stale
   }
 });
 
-test('concurrent native senders leave one complete atomic lease instead of deleting a newer turn', async () => {
+darwinOnlyTest('concurrent native senders leave one complete atomic lease instead of deleting a newer turn', async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'blobfish-hook-concurrent-'));
   const socketPath = path.join(directory, 'missing.sock');
   const leaseDirectory = path.join(directory, 'agent-task-leases');
@@ -791,7 +1051,7 @@ test('concurrent native senders leave one complete atomic lease instead of delet
   }
 });
 
-test('a new start safely replaces a corrupt private lease snapshot', async () => {
+darwinOnlyTest('a new start safely replaces a corrupt private lease snapshot', async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'blobfish-hook-corrupt-lease-'));
   const socketPath = path.join(directory, 'missing.sock');
   const leaseDirectory = path.join(directory, 'agent-task-leases');
@@ -814,7 +1074,7 @@ test('a new start safely replaces a corrupt private lease snapshot', async () =>
   }
 });
 
-test('native sender rejects a non-private lease directory instead of repairing and trusting it', async () => {
+darwinOnlyTest('native sender rejects a non-private lease directory instead of repairing and trusting it', async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'blobfish-hook-public-dir-'));
   const socketPath = path.join(directory, 'events.sock');
   const leaseDirectory = path.join(directory, 'agent-task-leases');
@@ -840,7 +1100,7 @@ test('native sender rejects a non-private lease directory instead of repairing a
   }
 });
 
-test('native sender rejects pre-positioned lock and lease symlinks', async () => {
+darwinOnlyTest('native sender rejects pre-positioned lock and lease symlinks', async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'blobfish-hook-symlink-'));
   const socketPath = path.join(directory, 'events.sock');
   const leaseDirectory = path.join(directory, 'agent-task-leases');
@@ -888,7 +1148,7 @@ test('native sender rejects pre-positioned lock and lease symlinks', async () =>
   }
 });
 
-test('native sender exits promptly instead of blocking on a held session lock', async () => {
+darwinOnlyTest('native sender exits promptly instead of blocking on a held session lock', async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'blobfish-hook-lock-timeout-'));
   const socketPath = path.join(directory, 'events.sock');
   const leaseDirectory = path.join(directory, 'agent-task-leases');
@@ -918,7 +1178,7 @@ test('native sender exits promptly instead of blocking on a held session lock', 
   }
 });
 
-test('native prune removes expired or corrupt leases and keeps fresh or symlink entries', () => {
+darwinOnlyTest('native prune removes expired or corrupt leases and keeps fresh or symlink entries', () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'blobfish-hook-prune-'));
   const leaseDirectory = path.join(directory, 'agent-task-leases');
   const now = Date.now();
@@ -994,7 +1254,7 @@ test('native prune removes expired or corrupt leases and keeps fresh or symlink 
   }
 });
 
-test('native prune skips a busy session and deletes it only after the lock is released', async () => {
+darwinOnlyTest('native prune skips a busy session and deletes it only after the lock is released', async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'blobfish-hook-prune-lock-'));
   const leaseDirectory = path.join(directory, 'agent-task-leases');
   const sessionId = 'busy-expired-session';
@@ -1023,7 +1283,7 @@ test('native prune skips a busy session and deletes it only after the lock is re
   }
 });
 
-test('native hook sender extracts the written request instead of attachment metadata', async () => {
+darwinOnlyTest('native hook sender extracts the written request instead of attachment metadata', async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'blobfish-hook-attachment-'));
   const socketPath = path.join(directory, 'events.sock');
   const settingsPath = path.join(directory, 'settings.json');
@@ -1055,7 +1315,7 @@ test('native hook sender extracts the written request instead of attachment meta
   }
 });
 
-test('native hook sender uses a readable fallback for attachment-only prompts and opaque identifiers', async () => {
+darwinOnlyTest('native hook sender uses a readable fallback for attachment-only prompts and opaque identifiers', async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'blobfish-hook-fallback-'));
   const socketPath = path.join(directory, 'events.sock');
   const settingsPath = path.join(directory, 'settings.json');
@@ -1082,7 +1342,7 @@ test('native hook sender uses a readable fallback for attachment-only prompts an
   }
 });
 
-test('native Claude hook sender keeps active background work and handles approval or session events', async () => {
+darwinOnlyTest('native Claude hook sender keeps active background work and handles approval or session events', async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'blobfish-hook-claude-'));
   const socketPath = path.join(directory, 'events.sock');
   const received = [];

@@ -12,6 +12,8 @@ const MAX_ALARMS = 50;
 const MIN_TIMER_MS = 60 * 1000;
 const MAX_TIMER_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_SNOOZE_MINUTES = 30;
+const QUICK_TIMER_CLOCK_THRESHOLD_MS = 15 * 60 * 1000;
+const TIMER_SOURCES = Object.freeze({ quick: 'quick', settings: 'settings' });
 const DEFAULT_CATCH_UP_MS = 10 * 60 * 1000;
 const MAX_RECONCILE_LOOKBACK_MS = 8 * 24 * 60 * 60 * 1000;
 const DEFAULT_CLOCK_STATE = Object.freeze({
@@ -161,6 +163,7 @@ function validateTimer(value, label = 'timer') {
     : requireSafeTimestamp(value.remainingMs, `${label}.remainingMs`);
   if (value.state === 'running' && dueAtMs === null) throw new Error(`${label}.dueAtMs is required while running`);
   if (value.state === 'paused' && remainingMs === null) throw new Error(`${label}.remainingMs is required while paused`);
+  const source = value.source === TIMER_SOURCES.quick ? TIMER_SOURCES.quick : TIMER_SOURCES.settings;
   return {
     id: requireId(value.id, `${label}.id`),
     label: normalizeLabel(value.label, `${label}.label`),
@@ -169,7 +172,23 @@ function validateTimer(value, label = 'timer') {
     createdAtMs: requireSafeTimestamp(value.createdAtMs, `${label}.createdAtMs`),
     dueAtMs: value.state === 'running' ? dueAtMs : null,
     remainingMs: value.state === 'paused' ? Math.min(remainingMs, MAX_TIMER_MS) : null,
+    source,
   };
+}
+
+function timerRemainingMs(timer, nowMs) {
+  if (!timer) return 0;
+  if (timer.state === 'running') return Math.max(0, (timer.dueAtMs ?? nowMs) - nowMs);
+  return Math.max(0, timer.remainingMs ?? 0);
+}
+
+function shouldShowClockAccessory(inputState, nowMs) {
+  const state = validateClockState(inputState);
+  requireSafeTimestamp(nowMs, 'nowMs');
+  if (state.alarms.some((alarm) => alarm.enabled)) return true;
+  if (state.alerts.some((alert) => alert.state === 'ringing' || alert.state === 'snoozed')) return true;
+  return state.timer?.source === TIMER_SOURCES.quick
+    && timerRemainingMs(state.timer, nowMs) <= QUICK_TIMER_CLOCK_THRESHOLD_MS;
 }
 
 function validateAlert(value, label = 'alert') {
@@ -382,7 +401,13 @@ function reconcileClockState(inputState, nowMs, workdays, options = {}) {
 function getNextDueAt(inputState, nowMs, workdays) {
   const state = validateClockState(inputState);
   const candidates = [];
-  if (state.timer?.state === 'running') candidates.push(state.timer.dueAtMs);
+  if (state.timer?.state === 'running') {
+    candidates.push(state.timer.dueAtMs);
+    if (state.timer.source === TIMER_SOURCES.quick) {
+      const revealAtMs = state.timer.dueAtMs - QUICK_TIMER_CLOCK_THRESHOLD_MS;
+      if (revealAtMs > nowMs) candidates.push(revealAtMs);
+    }
+  }
   for (const alert of state.alerts) {
     if (alert.state === 'snoozed') candidates.push(alert.dueAtMs);
   }
@@ -420,6 +445,7 @@ function createTimer(input, id, nowMs) {
     createdAtMs: nowMs,
     dueAtMs: nowMs + durationMs,
     remainingMs: null,
+    source: input.source === TIMER_SOURCES.quick ? TIMER_SOURCES.quick : TIMER_SOURCES.settings,
   });
 }
 
@@ -432,6 +458,8 @@ module.exports = {
   MAX_SNOOZE_MINUTES,
   MAX_TIMER_MS,
   MIN_TIMER_MS,
+  QUICK_TIMER_CLOCK_THRESHOLD_MS,
+  TIMER_SOURCES,
   alarmOccurrenceOnDate,
   collectAlarmOccurrences,
   createAlarm,
@@ -442,6 +470,8 @@ module.exports = {
   localDateKey,
   normalizeLabel,
   reconcileClockState,
+  shouldShowClockAccessory,
+  timerRemainingMs,
   validateAlarm,
   validateClockState,
   validatePreferences,

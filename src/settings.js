@@ -30,6 +30,8 @@ let diyMap = {};
 let diyArt = null;
 let accessoryMap = {};
 let accessoryCatalog = [];
+let runtimeAppVersion = '';
+let currentIntegrationStatus = {};
 const diyModel = globalThis.diyModel;
 const accessoryModel = globalThis.accessoryModel;
 const diyLoadGate = accessoryModel.createLatestRequestGate();
@@ -37,11 +39,41 @@ const panelTabs = [...document.querySelectorAll('.nav-item[data-panel]')];
 const panels = [...document.querySelectorAll('.settings-panel[data-panel-name]')];
 const uiI18n = globalThis.uiI18n;
 let currentUiLocale = uiI18n.DEFAULT_LOCALE;
+let runtimePlatform = 'darwin';
 
 function byId(id) { return document.getElementById(id); }
 function setChecked(id, value) { byId(id).checked = value; }
 function setValue(id, value) { byId(id).value = value; }
 function tr(key, values) { return uiI18n.t(currentUiLocale, key, values); }
+function isWindowsLocal() { return runtimePlatform === 'win32'; }
+
+function setRuntimePlatform(platform) {
+  runtimePlatform = platform === 'win32' ? 'win32' : 'darwin';
+  document.documentElement.dataset.platform = runtimePlatform;
+  applyPlatformCopy();
+}
+
+function applyPlatformCopy() {
+  if (!isWindowsLocal()) return;
+  const english = currentUiLocale === 'en';
+  document.title = english ? 'Blobfish Windows Local Settings' : '水滴鱼 Windows 本地版设置';
+  byId('connections-nav-hint').textContent = english
+    ? 'Codex, Claude, Classic Outlook'
+    : 'Codex、Claude、Classic Outlook';
+  byId('entry-hint').textContent = english
+    ? 'Right-click the pet, or click the Blobfish icon in the Windows system tray, to return here.'
+    : '右键角色，或点击 Windows 系统托盘里的水滴鱼图标，可以随时回到这里。';
+  byId('launch-at-login-note').textContent = english
+    ? 'Starts in the background and stays in the Windows system tray without occupying the taskbar.'
+    : '在后台启动并留在 Windows 系统托盘，不占用任务栏。';
+  byId('app-update-title').textContent = english ? 'Software updates' : '软件更新';
+  byId('app-update-note').textContent = english
+    ? 'Checks the official GitHub Release, downloads only the exact Windows x64 installer, and verifies its SHA-256 before launching it. The package is unsigned and may trigger SmartScreen.'
+    : '只检查 GitHub 正式 Release，下载准确匹配的 Windows x64 安装包，并在启动前校验 SHA-256。安装包未签名，可能触发 SmartScreen。';
+  byId('calendar-integration-label').textContent = english
+    ? 'Classic Outlook local calendar reminders'
+    : 'Classic Outlook 本地日历提醒';
+}
 
 function applyUiLocale(locale) {
   currentUiLocale = uiI18n.applyDocument(document, locale);
@@ -72,11 +104,18 @@ function applyUiLocale(locale) {
       if (integrationResults[provider]) renderAgentIntegration(provider, integrationResults[provider]);
     }
   }
+  if (runtimeAppVersion) renderAppVersion(runtimeAppVersion);
+  if (appUpdateResult) renderAppUpdate(appUpdateResult);
+  renderIntegrationStatus(currentIntegrationStatus);
+  applyPlatformCopy();
 }
 
 function renderAppVersion(version) {
   if (typeof version !== 'string') return;
-  byId('version-badge').textContent = `Pro${version}`;
+  runtimeAppVersion = version;
+  byId('version-badge').textContent = isWindowsLocal()
+    ? (currentUiLocale === 'en' ? `Windows Local · ${version}` : `Windows 本地版 · ${version}`)
+    : `Pro${version}`;
 }
 
 function activatePanel(panelId, options = {}) {
@@ -102,6 +141,7 @@ function syncDependentControls() {
     ['idle-enabled', 'idle-time-fields'],
     ['sound-needs-input-enabled', 'sound-needs-input-fields'],
     ['sound-task-complete-enabled', 'sound-task-complete-fields'],
+    ['performance-panel-enabled', 'performance-panel-position-fields'],
     ['performance-auto-quit-enabled', 'performance-memory-limit-fields'],
   ];
   for (const [toggleId, groupId] of dependencies) {
@@ -147,9 +187,9 @@ function setRangeValidity(startId, endId, message) {
   const end = byId(endId);
   start.setCustomValidity('');
   end.setCustomValidity('');
-  if (!start.value) start.setCustomValidity('请选择开始时间。');
-  if (!end.value) end.setCustomValidity('请选择结束时间。');
-  if (start.value && end.value && start.value >= end.value) end.setCustomValidity(message);
+  if (!start.value) start.setCustomValidity(tr('请选择开始时间。'));
+  if (!end.value) end.setCustomValidity(tr('请选择结束时间。'));
+  if (start.value && end.value && start.value >= end.value) end.setCustomValidity(tr(message));
 }
 
 function updateFormValidity() {
@@ -157,7 +197,9 @@ function updateFormValidity() {
   setRangeValidity('dayoff-greeting-start', 'dayoff-greeting-end', '结束时间必须晚于开始时间。');
   const idleMin = byId('idle-min');
   const idleMax = byId('idle-max');
-  idleMax.setCustomValidity(Number(idleMin.value) > Number(idleMax.value) ? '最长间隔不能短于最短间隔。' : '');
+  idleMax.setCustomValidity(Number(idleMin.value) > Number(idleMax.value)
+    ? tr('最长间隔不能短于最短间隔。')
+    : '');
 }
 
 function validateVisibleForm() {
@@ -201,6 +243,7 @@ function applyCharacterCopy(characterId) {
   byId('diy-hint').textContent = copy.diyHint || '调身体、鱼鳍和五官。左边实时预览，保存后桌面上的角色才会跟着变。';
   byId('diy-unsupported-copy').textContent = copy.diyUnsupported || '这个形象暂时不支持捏。换回水滴鱼就可以了。';
   byId('diy-preview').setAttribute('aria-label', copy.diyPreviewLabel || '捏鱼预览');
+  applyPlatformCopy();
 }
 
 function showStatus(message, isError = false) {
@@ -218,6 +261,11 @@ function formatBytes(bytes) {
   return `${(bytes / (1024 * 1024)).toFixed(bytes >= 100 * 1024 * 1024 ? 0 : 1)} MB`;
 }
 
+function formattedProductVersion(version) {
+  if (!isWindowsLocal()) return `Pro${version}`;
+  return currentUiLocale === 'en' ? `Windows Local ${version}` : `Windows 本地版 ${version}`;
+}
+
 function renderAppUpdate(result) {
   appUpdateResult = result || null;
   const { check, install, status: updateStatus } = appUpdateControls;
@@ -226,9 +274,10 @@ function renderAppUpdate(result) {
   install.hidden = true;
   install.disabled = false;
   if (!result || result.state === 'idle') {
+    const current = formattedProductVersion(result?.currentVersion || '…');
     updateStatus.textContent = currentUiLocale === 'en'
-      ? `Current version: Pro${result?.currentVersion || '…'}. Check GitHub releases whenever you need.`
-      : `当前是 Pro${result?.currentVersion || '…'}。需要时可以检查 GitHub 的正式版本。`;
+      ? `Current version: ${current}. Check GitHub releases whenever you need.`
+      : `当前是 ${current}。需要时可以检查 GitHub 的正式版本。`;
     return;
   }
   if (result.state === 'checking') {
@@ -239,19 +288,25 @@ function renderAppUpdate(result) {
     return;
   }
   if (result.state === 'available') {
-    updateStatus.textContent = currentUiLocale === 'en'
-      ? `Pro${result.version} is available (${formatBytes(result.asset.size)}). The app will replace itself and reopen after download.`
-      : `发现 Pro${result.version}（${formatBytes(result.asset.size)}）。下载完成后会自动替换并重新打开。`;
+    const available = formattedProductVersion(result.version);
+    updateStatus.textContent = isWindowsLocal()
+      ? (currentUiLocale === 'en'
+        ? `${available} is available (${formatBytes(result.asset.size)}). The verified installer will start after download.`
+        : `发现 ${available}（${formatBytes(result.asset.size)}）。下载并校验完成后会启动安装程序。`)
+      : (currentUiLocale === 'en'
+        ? `${available} is available (${formatBytes(result.asset.size)}). The app will replace itself and reopen after download.`
+        : `发现 ${available}（${formatBytes(result.asset.size)}）。下载完成后会自动替换并重新打开。`);
     install.hidden = false;
     install.textContent = currentUiLocale === 'en'
-      ? `Download and update to Pro${result.version}`
-      : `下载并更新到 Pro${result.version}`;
+      ? `Download and update to ${available}`
+      : `下载并更新到 ${available}`;
     return;
   }
   if (result.state === 'up-to-date') {
+    const current = formattedProductVersion(result.currentVersion);
     updateStatus.textContent = currentUiLocale === 'en'
-      ? `Pro${result.currentVersion} is up to date.`
-      : `已是最新版本 Pro${result.currentVersion}。`;
+      ? `${current} is up to date.`
+      : `已是最新版本 ${current}。`;
     return;
   }
   updateStatus.textContent = result.message || (
@@ -264,9 +319,12 @@ async function checkAppUpdate() {
   try {
     const result = await window.settingsAPI.checkAppUpdate();
     renderAppUpdate(result);
-    if (result.state === 'available') showStatus(currentUiLocale === 'en'
-      ? `Pro${result.version} is ready to download and install.`
-      : `发现 Pro${result.version}，可以直接下载并更新。`);
+    if (result.state === 'available') {
+      const available = formattedProductVersion(result.version);
+      showStatus(currentUiLocale === 'en'
+        ? `${available} is ready to download and install.`
+        : `发现 ${available}，可以直接下载并更新。`);
+    }
     else if (result.state === 'error') showStatus(result.message, true);
     return result;
   } catch (error) {
@@ -286,19 +344,31 @@ async function installAppUpdate() {
   let update = appUpdateResult;
   if (!update || update.state !== 'available') update = await checkAppUpdate();
   if (!update || update.state !== 'available') return;
-  const confirmed = window.confirm(currentUiLocale === 'en'
-    ? `Download and install Pro${update.version}?\n\nThis downloads the ${formatBytes(update.asset.size)} ${update.architecture === 'arm64' ? 'Apple silicon' : 'Intel'} build. The pet will quit, install the new version, and reopen automatically.\n\nIf the current location is read-only, the new version will be installed in your personal Applications folder without administrator access; the old copy will remain.`
-    : `下载并安装 Pro${update.version} 吗？\n\n将下载 ${formatBytes(update.asset.size)} 的 ${update.architecture === 'arm64' ? 'Apple 芯片' : 'Intel'} 版本。下载后水滴鱼会退出、安装新版本并自动重新打开。\n\n如果当前位置不可写，新版会自动安装到你个人的“应用程序”文件夹，不需要管理员权限；这种情况下旧版会保留。`);
+  const productVersion = formattedProductVersion(update.version);
+  const confirmed = window.confirm(isWindowsLocal()
+    ? (currentUiLocale === 'en'
+      ? `Download and install ${productVersion}?\n\nThis downloads the ${formatBytes(update.asset.size)} Windows x64 per-user installer, verifies its SHA-256, then quits the pet and starts the installer. The package is unsigned and may trigger SmartScreen.`
+      : `下载并安装 ${productVersion} 吗？\n\n将下载 ${formatBytes(update.asset.size)} 的 Windows x64 当前用户安装包，校验 SHA-256 后退出水滴鱼并启动安装。安装包未签名，可能触发 SmartScreen。`)
+    : (currentUiLocale === 'en'
+      ? `Download and install ${productVersion}?\n\nThis downloads the ${formatBytes(update.asset.size)} ${update.architecture === 'arm64' ? 'Apple silicon' : 'Intel'} build. The pet will quit, install the new version, and reopen automatically.\n\nIf the current location is read-only, the new version will be installed in your personal Applications folder without administrator access; the old copy will remain.`
+      : `下载并安装 ${productVersion} 吗？\n\n将下载 ${formatBytes(update.asset.size)} 的 ${update.architecture === 'arm64' ? 'Apple 芯片' : 'Intel'} 版本。下载后水滴鱼会退出、安装新版本并自动重新打开。\n\n如果当前位置不可写，新版会自动安装到你个人的“应用程序”文件夹，不需要管理员权限；这种情况下旧版会保留。`));
   if (!confirmed) return;
 
   appUpdateControls.check.disabled = true;
   appUpdateControls.install.disabled = true;
   appUpdateControls.status.textContent = currentUiLocale === 'en'
-    ? `Preparing to download Pro${update.version}…`
-    : `准备下载 Pro${update.version}…`;
+    ? `Preparing to download ${productVersion}…`
+    : `准备下载 ${productVersion}…`;
   try {
     const result = await window.settingsAPI.installAppUpdate();
     if (result.state === 'installing') {
+      if (isWindowsLocal()) {
+        const installing = formattedProductVersion(result.version);
+        appUpdateControls.status.textContent = currentUiLocale === 'en'
+          ? `${installing} is verified. Quitting and starting the per-user installer…`
+          : `${installing} 已校验，正在退出并启动当前用户安装程序…`;
+        return;
+      }
       const destination = result.installLocation === 'user-applications'
         ? (currentUiLocale === 'en' ? 'your personal Applications folder' : '个人“应用程序”文件夹')
         : (currentUiLocale === 'en' ? 'the current folder' : '当前文件夹');
@@ -341,16 +411,18 @@ function renderAppUpdateProgress(progress) {
     const destination = personalApplications
       ? (currentUiLocale === 'en' ? ', then install to your personal Applications folder' : '，稍后安装到个人“应用程序”文件夹')
       : '';
+    const productVersion = formattedProductVersion(progress.version);
     appUpdateControls.status.textContent = currentUiLocale === 'en'
-      ? `Downloading Pro${progress.version} ${suffix}${destination}…`
-      : `正在下载 Pro${progress.version} ${suffix}${destination}…`;
+      ? `Downloading ${productVersion} ${suffix}${destination}…`
+      : `正在下载 ${productVersion} ${suffix}${destination}…`;
   } else if (progress.state === 'installing') {
     const destination = personalApplications
       ? (currentUiLocale === 'en' ? ' in your personal Applications folder' : '到个人“应用程序”文件夹')
       : '';
+    const productVersion = formattedProductVersion(progress.version);
     appUpdateControls.status.textContent = currentUiLocale === 'en'
-      ? `Pro${progress.version} verified. Preparing installation${destination}…`
-      : `Pro${progress.version} 已校验，正在准备安装${destination}…`;
+      ? `${productVersion} verified. Preparing installation${destination}…`
+      : `${productVersion} 已校验，正在准备安装${destination}…`;
   }
 }
 
@@ -617,22 +689,55 @@ function renderAccessoryControls() {
   const spec = currentAccessorySpec();
   for (const slot of accessoryModel.ACCESSORY_SLOTS) {
     if (!slots[slot.key]) continue;
+    const characterManifest = {
+      id: diyArt.id,
+      accessories: diyArt.accessories,
+      expressions: diyArt.expressions,
+    };
 
     if (slot.systemAccessoryId) {
       const systemField = document.createElement('div');
       systemField.className = 'field accessory-system-field';
       const systemTitle = document.createElement('strong');
-      systemTitle.textContent = tr(slot.label);
+      systemTitle.textContent = currentUiLocale === 'en' ? 'Alarm style and position' : '闹钟样式与位置';
       const systemHint = document.createElement('span');
-      systemHint.textContent = tr('设好闹钟后自动出现；这里只调整它在角色手边的位置。');
-      systemField.append(systemTitle, systemHint);
+      systemHint.textContent = currentUiLocale === 'en'
+        ? 'The clock appears for alarms and during the final 15 minutes of a quick timer.'
+        : '闹钟启用时会出现；快速计时只在最后 15 分钟拿起。';
+      const select = document.createElement('select');
+      select.dataset.accessorySlot = slot.key;
+      const choices = accessoryModel.compatibleAccessories(
+        accessoryCatalog,
+        characterManifest,
+        slot.key,
+      );
+      for (const item of choices) {
+        const option = document.createElement('option');
+        option.value = item.id;
+        option.textContent = uiI18n.localizeAccessoryName(item.id, item.displayName, currentUiLocale);
+        select.appendChild(option);
+      }
+      const selectedID = choices.some((item) => item.id === spec.equipped[slot.key])
+        ? spec.equipped[slot.key]
+        : slot.systemAccessoryId;
+      select.value = selectedID;
+      systemField.append(systemTitle, systemHint, select);
       container.appendChild(systemField);
 
       const sliders = document.createElement('div');
       sliders.className = 'range-stack accessory-sliders';
-      for (const sliderField of accessoryModel.tuningFieldsForAccessory(slot.systemAccessoryId)) {
-        sliders.appendChild(buildAccessorySlider(() => slot.systemAccessoryId, sliderField));
-      }
+      const rebuildSliders = () => {
+        sliders.replaceChildren();
+        for (const sliderField of accessoryModel.tuningFieldsForAccessory(select.value || slot.systemAccessoryId)) {
+          sliders.appendChild(buildAccessorySlider(() => select.value || slot.systemAccessoryId, sliderField));
+        }
+      };
+      rebuildSliders();
+      select.addEventListener('change', () => {
+        currentAccessorySpec().equipped[slot.key] = select.value || slot.systemAccessoryId;
+        rebuildSliders();
+        renderDiyPreview();
+      });
       container.appendChild(sliders);
       continue;
     }
@@ -647,11 +752,6 @@ function renderAccessoryControls() {
     none.value = '';
     none.textContent = tr(slot.empty);
     select.appendChild(none);
-    const characterManifest = {
-      id: diyArt.id,
-      accessories: diyArt.accessories,
-      expressions: diyArt.expressions,
-    };
     for (const item of accessoryModel.compatibleAccessories(
       accessoryCatalog,
       characterManifest,
@@ -728,7 +828,11 @@ function renderDiyPreview() {
     svg,
     { id: diyArt.id, accessories: diyArt.accessories, expressions: diyArt.expressions },
     accessoryCatalog,
-    accessoryModel.withAccessoryEquipped(currentAccessorySpec(), 'clock', 'alarm-clock'),
+    accessoryModel.withAccessoryEquipped(
+      currentAccessorySpec(),
+      'clock',
+      currentAccessorySpec().equipped.clock || 'alarm-clock',
+    ),
   );
 }
 
@@ -759,37 +863,63 @@ async function loadDiy(packId) {
     if (!diyLoadGate.isCurrent(request, packId) || byId('character-pack').value !== packId) return;
     diyArt = null;
     const displayName = charactersById.get(packId)?.displayName || packId;
-    showStatus(`无法加载“${displayName}”的形象预览，请重新选择角色后再试。`, true);
+    showStatus(tr('无法加载“{displayName}”的形象预览，请重新选择角色后再试。', { displayName }), true);
     console.error(`Failed to load DIY art for ${packId}:`, error);
   }
 }
 
 function renderIntegrationStatus(integrationStatus = {}) {
-  const labels = currentUiLocale === 'en' ? {
-    disabled: 'disabled',
-    requesting: 'requesting calendar permission…',
-    authorized: 'authorized · read locally',
-    notDetermined: 'permission not decided',
-    denied: 'permission denied',
-    restricted: 'restricted by the system',
-    writeOnly: 'write-only permission · cannot read',
-    unknown: 'unknown permission state',
-    error: 'connection failed · see logs',
-  } : {
-    disabled: '未启用',
-    requesting: '正在请求日历权限…',
-    authorized: '已授权，只在本机读取',
-    notDetermined: '尚未决定权限',
-    denied: '权限被拒绝',
-    restricted: '权限受系统限制',
-    writeOnly: '只有写入权限，无法读取',
-    unknown: '权限状态未知',
-    error: '连接失败，请查看日志',
-  };
+  currentIntegrationStatus = integrationStatus;
+  const labels = currentUiLocale === 'en'
+    ? (isWindowsLocal() ? {
+      disabled: 'disabled',
+      requesting: 'connecting to Classic Outlook…',
+      authorized: 'connected · read locally',
+      unavailable: 'Classic Outlook unavailable or not installed',
+      notDetermined: 'connection not decided',
+      denied: 'access denied',
+      restricted: 'restricted by the system',
+      writeOnly: 'write-only access · cannot read',
+      unknown: 'unknown connection state',
+      error: 'connection failed · see logs',
+    } : {
+      disabled: 'disabled',
+      requesting: 'requesting calendar permission…',
+      authorized: 'authorized · read locally',
+      unavailable: 'calendar unavailable',
+      notDetermined: 'permission not decided',
+      denied: 'permission denied',
+      restricted: 'restricted by the system',
+      writeOnly: 'write-only permission · cannot read',
+      unknown: 'unknown permission state',
+      error: 'connection failed · see logs',
+    })
+    : (isWindowsLocal() ? {
+      disabled: '未启用',
+      requesting: '正在连接 Classic Outlook…',
+      authorized: '已连接，只在本机读取',
+      unavailable: 'Classic Outlook 不可用或尚未安装',
+      notDetermined: '尚未建立连接',
+      denied: '访问被拒绝',
+      restricted: '受系统限制',
+      writeOnly: '只有写入权限，无法读取',
+      unknown: '连接状态未知',
+      error: '连接失败，请查看日志',
+    } : {
+      disabled: '未启用',
+      requesting: '正在请求日历权限…',
+      authorized: '已授权，只在本机读取',
+      unavailable: '日历不可用',
+      notDetermined: '尚未决定权限',
+      denied: '权限被拒绝',
+      restricted: '权限受系统限制',
+      writeOnly: '只有写入权限，无法读取',
+      unknown: '权限状态未知',
+      error: '连接失败，请查看日志',
+    });
   const statusName = integrationStatus.calendar || 'disabled';
-  byId('calendar-status').textContent = currentUiLocale === 'en'
-    ? `Calendar: ${labels[statusName] || labels.unknown}`
-    : `日历：${labels[statusName] || labels.unknown}`;
+  const calendarName = isWindowsLocal() ? 'Classic Outlook' : (currentUiLocale === 'en' ? 'Calendar' : '日历');
+  byId('calendar-status').textContent = `${calendarName}: ${labels[statusName] || labels.unknown}`;
   const bridgeLabels = currentUiLocale === 'en' ? {
     starting: 'Starting…',
     listening: 'Local receiver ready (platform connection not yet verified)',
@@ -985,11 +1115,11 @@ async function pollTerminalOperation(provider, operation) {
     await new Promise((resolve) => setTimeout(resolve, 1000));
     const result = await refreshAgentIntegration(provider);
     if (result.state === 'error' && (!result.repairable || result.operationFailed)) {
-      showStatus(`连接操作失败：${result.error}`, true);
+      showStatus(tr('连接操作失败：{message}', { message: result.error }), true);
       return;
     }
     if (operation === 'disconnect' && result.state === 'not-installed') {
-      showStatus('已经断开。重新打开 Claude Code 会话后生效。');
+      showStatus(tr('已经断开。重新打开 Claude Code 会话后生效。'));
       return;
     }
     if (operation !== 'disconnect' && result.state === 'connected') {
@@ -997,7 +1127,7 @@ async function pollTerminalOperation(provider, operation) {
       return;
     }
   }
-  showStatus('暂时没有检测到结果。请查看 Terminal 中的信息，再点“重新检测连接状态”。', true);
+  showStatus(tr('暂时没有检测到结果。请查看 Terminal 中的信息，再点“重新检测连接状态”。'), true);
 }
 
 async function manageAgentIntegration(provider, forceRepair = false) {
@@ -1014,20 +1144,20 @@ async function manageAgentIntegration(provider, forceRepair = false) {
       : await window.settingsAPI.installAgentIntegration(provider);
     renderAgentIntegration(provider, result);
     if (result.state === 'opened') {
-      showStatus('已打开 Codex 插件页。确认安装后，新开任务并在 /hooks 中审查这个 Hook。');
+      showStatus(tr('已打开 Codex 插件页。确认安装后，新开任务并在 /hooks 中审查这个 Hook。'));
       return;
     }
     if (result.state === 'terminal-opened') {
       showStatus(result.operation === 'migrate'
-        ? '已在 Terminal 中开始升级 Claude Code 旧版插件，完成后这里会自动更新。'
-        : '已在 Terminal 中开始操作 Claude Code，完成后这里会自动更新。');
+        ? tr('已在 Terminal 中开始升级 Claude Code 旧版插件，完成后这里会自动更新。')
+        : tr('已在 Terminal 中开始操作 Claude Code，完成后这里会自动更新。'));
       await pollTerminalOperation(provider, result.operation);
       return;
     }
     await testAgentIntegration(provider);
   } catch (error) {
     renderAgentIntegration(provider, { ...current, state: 'error', error: error.message });
-    showStatus(`连接失败：${error.message}`, true);
+    showStatus(tr('连接失败：{message}', { message: error.message }), true);
   } finally {
     integrationOperations.delete(provider);
     byId('refresh-integrations').disabled = integrationOperations.size > 0;
@@ -1038,7 +1168,7 @@ async function manageAgentIntegration(provider, forceRepair = false) {
 async function disconnectAgentIntegration(provider) {
   if (integrationOperations.has(provider)) return;
   const name = provider === 'codex' ? 'Codex' : 'Claude Code';
-  if (!window.confirm(`断开水滴鱼与 ${name} 的状态连接？`)) return;
+  if (!window.confirm(tr('断开水滴鱼与 {name} 的状态连接？', { name }))) return;
   const current = integrationResults[provider] || {};
   integrationOperations.set(provider, 'disconnect');
   byId('refresh-integrations').disabled = true;
@@ -1047,19 +1177,19 @@ async function disconnectAgentIntegration(provider) {
     const result = await window.settingsAPI.disconnectAgentIntegration(provider);
     renderAgentIntegration(provider, result);
     if (result.state === 'opened-disconnect') {
-      showStatus('已打开 Codex 插件页。此环境没有 Codex CLI，请在页面里移除水滴鱼插件。');
+      showStatus(tr('已打开 Codex 插件页。此环境没有 Codex CLI，请在页面里移除水滴鱼插件。'));
       return;
     }
     if (result.state === 'terminal-opened') {
-      showStatus('已在 Terminal 中开始断开 Claude Code，完成后这里会自动更新。');
+      showStatus(tr('已在 Terminal 中开始断开 Claude Code，完成后这里会自动更新。'));
       await pollTerminalOperation(provider, 'disconnect');
       return;
     }
-    showStatus(`已经断开 ${name}。`);
+    showStatus(tr('已经断开 {name}。', { name }));
     await refreshAgentIntegration(provider);
   } catch (error) {
     renderAgentIntegration(provider, { ...current, state: 'error', error: error.message });
-    showStatus(`断开失败：${error.message}`, true);
+    showStatus(tr('断开失败：{message}', { message: error.message }), true);
   } finally {
     integrationOperations.delete(provider);
     byId('refresh-integrations').disabled = integrationOperations.size > 0;
@@ -1072,13 +1202,13 @@ async function testAgentIntegration(provider) {
     const result = await window.settingsAPI.testAgentIntegration(provider);
     renderAgentIntegration(provider, result);
     showStatus(provider === 'codex'
-      ? '等待真实状态：请新开或继续一个 Codex 任务，并确认 /hooks 已信任。'
-      : '等待真实状态：请在新开的 Claude Code 会话里提交一条任务。');
+      ? tr('等待真实状态：请新开或继续一个 Codex 任务，并确认 /hooks 已信任。')
+      : tr('等待真实状态：请在新开的 Claude Code 会话里提交一条任务。'));
     clearTimeout(connectionTestTimers[provider]);
     connectionTestTimers[provider] = setTimeout(() => refreshAgentIntegration(provider), 61000);
     return result;
   } catch (error) {
-    showStatus(`测试失败：${error.message}`, true);
+    showStatus(tr('测试失败：{message}', { message: error.message }), true);
     return null;
   }
 }
@@ -1103,16 +1233,16 @@ async function runPrimaryAgentAction(provider) {
       try {
         const result = await window.settingsAPI.setAgentIntegrationReceiving(provider, true);
         renderAgentIntegration(provider, result);
-        showStatus('已经恢复接收任务状态。现在可以开始验证连接。');
+        showStatus(tr('已经恢复接收任务状态。现在可以开始验证连接。'));
       } catch (error) {
-        showStatus(`恢复接收失败：${error.message}`, true);
+        showStatus(tr('恢复接收失败：{message}', { message: error.message }), true);
       }
       break;
     }
     case 'details':
       controls.details.open = true;
       controls.details.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-      showStatus('处理原因已经展开；水滴鱼没有自动删除任何插件。');
+      showStatus(tr('处理原因已经展开；水滴鱼没有自动删除任何插件。'));
       break;
     default:
       break;
@@ -1159,8 +1289,14 @@ function renderConfig(config, characters, languages, sounds, accessories) {
   setValue('pet-move-axis', config.pet.moveAxis || 'horizontal');
   setChecked('roam-with-tasks', config.pet.roamWhenTasks !== false);
   setChecked('roam-without-tasks', config.pet.roamWhenNoTasks);
+  setChecked('flip-on-bounce', config.pet.flipOnBounce !== false);
   setChecked('launch-at-login', config.startup.launchAtLogin);
   setChecked('performance-panel-enabled', config.performance?.panelEnabled === true);
+  setValue('performance-panel-side', config.performance?.panelSide || 'left');
+  setValue('performance-panel-vertical', config.performance?.panelVerticalPosition ?? 0.5);
+  byId('performance-panel-vertical-output').value = `${Math.round((config.performance?.panelVerticalPosition ?? 0.5) * 100)}%`;
+  setValue('performance-panel-distance', config.performance?.panelDistance ?? 6);
+  byId('performance-panel-distance-output').value = `${config.performance?.panelDistance ?? 6}px`;
   setChecked('performance-auto-quit-enabled', config.performance?.autoQuitEnabled === true);
   setValue('performance-memory-limit', config.performance?.memoryLimitMb || 1024);
   setChecked('integration-codex', config.integrations.codex);
@@ -1180,6 +1316,7 @@ function renderConfig(config, characters, languages, sounds, accessories) {
   loadDiy(config.pet.characterPackId);
   syncDependentControls();
   updateFormValidity();
+  applyPlatformCopy();
 }
 
 function readConfig() {
@@ -1233,6 +1370,7 @@ function readConfig() {
       scale: Number(scaleInput.value),
       roamWhenTasks: byId('roam-with-tasks').checked,
       roamWhenNoTasks: byId('roam-without-tasks').checked,
+      flipOnBounce: byId('flip-on-bounce').checked,
       moveAxis: byId('pet-move-axis').value,
       customization: diyMap,
       accessories: accessoryMap,
@@ -1244,6 +1382,9 @@ function readConfig() {
       panelEnabled: byId('performance-panel-enabled').checked,
       autoQuitEnabled: byId('performance-auto-quit-enabled').checked,
       memoryLimitMb: Number(byId('performance-memory-limit').value || 1024),
+      panelSide: byId('performance-panel-side').value,
+      panelVerticalPosition: Number(byId('performance-panel-vertical').value || 0.5),
+      panelDistance: Number(byId('performance-panel-distance').value || 6),
     },
     integrations: {
       codex: byId('integration-codex').checked,
@@ -1290,9 +1431,17 @@ for (const tab of panelTabs) {
   });
 }
 
-for (const toggleId of ['workday-greeting-enabled', 'dayoff-greeting-enabled', 'quiet-enabled', 'idle-enabled', 'sound-needs-input-enabled', 'sound-task-complete-enabled', 'performance-auto-quit-enabled']) {
+for (const toggleId of ['workday-greeting-enabled', 'dayoff-greeting-enabled', 'quiet-enabled', 'idle-enabled', 'sound-needs-input-enabled', 'sound-task-complete-enabled', 'performance-panel-enabled', 'performance-auto-quit-enabled']) {
   byId(toggleId).addEventListener('change', syncDependentControls);
 }
+
+byId('performance-panel-vertical').addEventListener('input', (event) => {
+  byId('performance-panel-vertical-output').value = `${Math.round(Number(event.target.value) * 100)}%`;
+});
+
+byId('performance-panel-distance').addEventListener('input', (event) => {
+  byId('performance-panel-distance-output').value = `${Number(event.target.value)}px`;
+});
 
 document.querySelectorAll('.sound-preview-button').forEach((button) => {
   button.addEventListener('click', async () => {
@@ -1360,42 +1509,44 @@ openClockButton.addEventListener('click', async () => {
   try {
     await window.settingsAPI.openClock();
   } catch (error) {
-    showStatus(`无法打开闹钟与计时器：${error.message}`, true);
+    showStatus(tr('无法打开闹钟与计时器：{message}', { message: error.message }), true);
   }
 });
 
 form.addEventListener('submit', async (event) => {
   event.preventDefault();
   if (!validateVisibleForm()) {
-    showStatus('有一项时间设置需要修改。', true);
+    showStatus(tr('有一项时间设置需要修改。'), true);
     return;
   }
   setBusy(true);
   try {
     const result = await window.settingsAPI.save(readConfig());
+    setRuntimePlatform(result.platform);
     renderAppVersion(result.appVersion);
     renderConfig(result.config, result.characters, result.languages, result.taskCompleteSounds, result.accessories);
     renderIntegrationStatus(result.integrationStatus);
     refreshAgentIntegrations();
-    showStatus(activeSettingsCopy?.savedStatus || '已保存。');
+    showStatus(activeSettingsCopy?.savedStatus || tr('已保存。'));
   } catch (error) {
-    showStatus(`保存失败：${error.message}`, true);
+    showStatus(tr('保存失败：{message}', { message: error.message }), true);
   } finally {
     setBusy(false);
   }
 });
 
 resetButton.addEventListener('click', async () => {
-  if (!window.confirm('恢复所有默认设置？')) return;
+  if (!window.confirm(tr('恢复所有默认设置？'))) return;
   setBusy(true);
   try {
     const result = await window.settingsAPI.reset();
+    setRuntimePlatform(result.platform);
     renderAppVersion(result.appVersion);
     renderConfig(result.config, result.characters, result.languages, result.taskCompleteSounds, result.accessories);
     renderIntegrationStatus(result.integrationStatus);
-    showStatus(activeSettingsCopy?.resetStatus || '已经恢复默认。');
+    showStatus(activeSettingsCopy?.resetStatus || tr('已经恢复默认。'));
   } catch (error) {
-    showStatus(`恢复失败：${error.message}`, true);
+    showStatus(tr('恢复失败：{message}', { message: error.message }), true);
   } finally {
     setBusy(false);
   }
@@ -1403,14 +1554,15 @@ resetButton.addEventListener('click', async () => {
 
 window.settingsAPI.load()
   .then((result) => {
+    setRuntimePlatform(result.platform);
+    renderConfig(result.config, result.characters, result.languages, result.taskCompleteSounds, result.accessories);
     renderAppVersion(result.appVersion);
     renderAppUpdate({ state: 'idle', currentVersion: result.appVersion });
-    renderConfig(result.config, result.characters, result.languages, result.taskCompleteSounds, result.accessories);
     renderIntegrationStatus(result.integrationStatus);
     refreshAgentIntegrations();
     if (result.warning) showStatus(result.warning, true);
   })
-  .catch((error) => showStatus(`读取设置失败：${error.message}`, true));
+  .catch((error) => showStatus(tr('读取设置失败：{message}', { message: error.message }), true));
 
 window.settingsAPI.onIntegrationStatus((integrationStatus) => renderIntegrationStatus(integrationStatus));
 window.settingsAPI.onAppUpdateProgress(renderAppUpdateProgress);
@@ -1420,7 +1572,7 @@ window.settingsAPI.onAgentConnectionHealth((health) => {
   refreshAgentIntegration(health.provider).then((result) => {
     const usable = result.state === 'connected' || result.state === 'cli-missing';
     if (testPassed && usable && result.receiveEnabled !== false) {
-      showStatus('连接测试通过。鱼已经收到真实任务状态。');
+      showStatus(tr('连接测试通过。鱼已经收到真实任务状态。'));
     }
   });
 });
@@ -1433,5 +1585,8 @@ window.settingsAPI.onSettingChanged((setting) => {
   }
   if (setting?.path === 'performance.panelEnabled' && typeof setting.value === 'boolean') {
     setChecked('performance-panel-enabled', setting.value);
+  }
+  if (setting?.path === 'startup.launchAtLogin' && typeof setting.value === 'boolean') {
+    setChecked('launch-at-login', setting.value);
   }
 });

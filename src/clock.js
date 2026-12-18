@@ -261,6 +261,7 @@ document.querySelectorAll('[data-quick-minutes]').forEach((button) => {
     void run(() => window.clockAPI.startTimer({
       durationMinutes,
       label: durationMinutes === 25 ? (state.uiLocale === 'en' ? 'Focus' : '专注') : '',
+      source: 'quick',
     }), state.uiLocale === 'en' ? 'Timer started.' : '计时开始。');
   });
 });

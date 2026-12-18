@@ -17,7 +17,9 @@ test('clock store round-trips validated state with private permissions', () => {
     });
     assert.equal(saved.lastReconciledAtMs, 123);
     assert.equal(new ClockStore(directory).load().lastReconciledAtMs, 123);
-    assert.equal(fs.statSync(path.join(directory, 'clock-state.json')).mode & 0o777, 0o600);
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(path.join(directory, 'clock-state.json')).mode & 0o777, 0o600);
+    }
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }

@@ -12,6 +12,7 @@ const active = {
   systemPaused: false,
   agentMovementPaused: false,
   hoverPaused: false,
+  tasksActive: false,
   allTasksWaiting: false,
 };
 
@@ -33,6 +34,12 @@ test('a task waiting for attention keeps idle chatter out of the way', () => {
   const waiting = { ...active, agentMovementPaused: true, allTasksWaiting: true };
   assert.equal(shouldPauseMovement(waiting), true);
   assert.equal(shouldPauseIdleSpeech(waiting), true);
+});
+
+test('any active task suppresses idle chatter even when task roaming is allowed', () => {
+  const running = { ...active, tasksActive: true, agentMovementPaused: false };
+  assert.equal(shouldPauseMovement(running), false);
+  assert.equal(shouldPauseIdleSpeech(running), true);
 });
 
 test('task and idle roaming switches form four independent movement modes', () => {

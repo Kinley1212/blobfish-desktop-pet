@@ -70,16 +70,85 @@ jobs:
           include-hidden-files: true
           retention-days: 7
 
+  build-windows:
+    name: Build Windows local x64
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.12.0"
+          cache: npm
+      - name: Verify tag and product version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tagVersion = $env:GITHUB_REF_NAME.Substring(1)
+          $plist = Get-Content -LiteralPath 'native-appkit/App/Info.plist' -Raw
+          $match = [regex]::Match($plist, '<key>CFBundleShortVersionString</key>\s*<string>([^<]+)</string>')
+          if (-not $match.Success -or $match.Groups[1].Value -ne $tagVersion) {
+            throw "Tag $tagVersion does not match product version"
+          }
+      - name: Install locked dependencies
+        run: npm ci
+      - name: Run cross-platform tests
+        run: npm test
+      - name: Package Windows local edition
+        run: npm run package:win:x64
+      - name: Verify packaged Windows version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $output = Join-Path $PWD 'release/windows-x64'
+          $asar = Get-ChildItem -Path $output -Recurse -File -Filter 'app.asar' | Select-Object -First 1
+          if (-not $asar) { throw 'Packaged app.asar was not found' }
+          $packagedVersion = & node -e "const asar=require('@electron/asar'); const manifest=JSON.parse(asar.extractFile(process.argv[1],'package.json').toString('utf8')); process.stdout.write(manifest.version)" $asar.FullName
+          if ($LASTEXITCODE -ne 0) { throw 'Could not read packaged app version' }
+          $tagVersion = $env:GITHUB_REF_NAME.Substring(1)
+          if ($packagedVersion -ne $tagVersion) {
+            throw "Packaged version $packagedVersion does not match tag $tagVersion"
+          }
+      - name: Generate Windows stable update manifest
+        if: ${{ !contains(github.ref_name, '-') }}
+        run: node scripts/generate-windows-release-manifest.js release/windows-x64
+      - name: Generate Windows artifact checksums
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $output = Join-Path $PWD 'release/windows-x64'
+          $artifacts = @(Get-ChildItem -Path $output -File | Where-Object {
+            $_.Name -match 'Blobfish-Windows-Local-.+-x64-(Setup|Portable)\.exe$' -or
+            $_.Name -match 'Blobfish-Windows-Local-.+-x64\.zip$'
+          } | Sort-Object Name)
+          if ($artifacts.Count -ne 3) { throw "Expected three Windows artifacts, found $($artifacts.Count)" }
+          $lines = $artifacts | ForEach-Object {
+            $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash *$($_.Name)"
+          }
+          Set-Content -LiteralPath (Join-Path $output 'SHA256SUMS.txt') -Value $lines -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-release-x64
+          path: |
+            release/windows-x64/*-Setup.exe
+            release/windows-x64/*-Portable.exe
+            release/windows-x64/*.zip
+            release/windows-x64/blobfish-windows-latest.json
+            release/windows-x64/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7
+
   publish:
     name: Publish GitHub Release
-    needs: build
+    needs: [build, build-windows]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          pattern: native-release-*
+          pattern: "*-release-*"
           path: release
           merge-multiple: true
       - name: Generate native update manifest
@@ -88,15 +157,24 @@ jobs:
         shell: bash
         run: |
           version="${GITHUB_REF_NAME#v}"
+          windows_manifest_note=""
+          if [[ "$GITHUB_REF_NAME" != *-* ]]; then
+            windows_manifest_note='- `blobfish-windows-latest.json`：Windows 本地版一键更新清单'
+          fi
           cat > release-notes.md <<NOTES
           ## 水滴鱼 ${version}
 
           - \`BlobfishNative-${version}-macOS-arm64.zip\`：Apple Silicon Mac 原生安装包
           - \`BlobfishNative-${version}-macOS-x64.zip\`：Intel Mac 原生安装包
           - \`blobfish-native-latest.json\`：原生版一键更新清单
-          - 两个安装包均为纯 Swift / AppKit，不包含 Electron
+          - \`Blobfish-Windows-Local-${version}-x64-Setup.exe\`：Windows x64 当前用户安装包
+          - \`Blobfish-Windows-Local-${version}-x64-Portable.exe\`：Windows x64 便携版
+          - \`Blobfish-Windows-Local-${version}-x64.zip\`：Windows x64 ZIP
+          ${windows_manifest_note}
 
-          本项目为自用桌宠，不使用付费 Apple Developer ID。安装包采用 ad-hoc 签名，未经 Apple 公证；macOS 首次打开时可能显示“无法验证开发者”，请在“系统设置 → 隐私与安全性”中确认打开。
+          macOS 安装包均为纯 Swift / AppKit，不包含 Electron。Windows 本地版不含串门、鱼鱼传话、独立角色对话或小游戏。
+
+          本项目为自用桌宠，不使用付费 Apple Developer ID 或 Windows 代码签名。macOS 安装包采用 ad-hoc 签名且未经 Apple 公证；Windows 安装包未签名，首次下载可能触发 SmartScreen。请只使用本仓库 Release 中附带 SHA-256 的产物。
           NOTES
       - name: Publish release
         env:
@@ -106,9 +184,18 @@ jobs:
           set -euo pipefail
           prerelease=()
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then prerelease+=(--prerelease); fi
-          gh release create "$GITHUB_REF_NAME" \
-            release/BlobfishNative-*-macOS-*.zip \
-            release/blobfish-native-latest.json \
+          assets=(
+            release/BlobfishNative-*-macOS-*.zip
+            release/blobfish-native-latest.json
+            release/Blobfish-Windows-Local-*-x64-Setup.exe
+            release/Blobfish-Windows-Local-*-x64-Portable.exe
+            release/Blobfish-Windows-Local-*-x64.zip
+            release/SHA256SUMS.txt
+          )
+          if [[ "$GITHUB_REF_NAME" != *-* ]]; then
+            assets+=(release/blobfish-windows-latest.json)
+          fi
+          gh release create "$GITHUB_REF_NAME" "${assets[@]}" \
             --verify-tag \
             --title "水滴鱼 ${GITHUB_REF_NAME#v}" \
             --generate-notes \

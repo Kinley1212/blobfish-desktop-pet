@@ -12,7 +12,7 @@ function shouldPauseMovement(state) {
 }
 
 function shouldPauseIdleSpeech(state) {
-  return hasCommonPause(state) || Boolean(state.allTasksWaiting);
+  return hasCommonPause(state) || Boolean(state.tasksActive || state.allTasksWaiting);
 }
 
 function shouldPauseAgentMovement(snapshot, petConfig) {

@@ -58,5 +58,26 @@ test('performance sample reports bounded percentages and memory in MB', () => {
   assert.equal(result.sample.systemMemoryTotalMb, 16 * 1024);
   assert.equal(result.sample.systemMemoryPercent, 75);
   assert.equal(result.sample.appMemoryMb, 200);
+  assert.ok(Math.abs(result.sample.appMemoryPercent - 1.220703125) < 0.000001);
   assert.equal(result.sample.appCpuPercent, 0.5);
+});
+
+test('app memory percentage is bounded and unavailable without physical memory capacity', () => {
+  const oversized = buildPerformanceSample({
+    previousCpuTimes: null,
+    cpus: [],
+    systemMemory: { total: 100 * 1024, free: 0 },
+    appMetrics: [{ type: 'Browser', memory: { workingSetSize: 200 * 1024 } }],
+    now: 1,
+  });
+  assert.equal(oversized.sample.appMemoryPercent, 100);
+
+  const unavailable = buildPerformanceSample({
+    previousCpuTimes: null,
+    cpus: [],
+    systemMemory: { total: 0, free: 0 },
+    appMetrics: [{ type: 'Browser', memory: { workingSetSize: 200 * 1024 } }],
+    now: 2,
+  });
+  assert.equal(unavailable.sample.appMemoryPercent, null);
 });

@@ -48,6 +48,11 @@ body.has-task-bubble #bubble[data-placement="below"] {
   top: calc(var(--pet-top) + var(--pet-height) + 58px);
 }
 
+html[data-pet-surface="combined"] body.has-clock-alert #task-bubble {
+  opacity: 0;
+  visibility: hidden;
+}
+
 #bubble[data-placement="below"] {
   top: calc(var(--pet-top) + var(--pet-height) + 8px);
   transform: translateX(-50%);
@@ -83,11 +88,6 @@ body.has-task-bubble #bubble[data-placement="below"] {
   transform: translateX(-50%);
 }
 
-body.has-clock-alert #task-bubble {
-  opacity: 0;
-  visibility: hidden;
-}
-
 #clock-alert {
   position: absolute;
   top: calc(var(--pet-top) - 10px);
@@ -110,6 +110,31 @@ body.has-clock-alert #task-bubble {
   opacity: 1;
   pointer-events: auto;
   transform: translate(-50%, -100%) scale(1);
+}
+
+#clock-prop {
+  --dir: 1;
+  position: absolute;
+  z-index: 5;
+  display: none;
+  width: var(--scene-width, 1px);
+  height: var(--scene-height, 1px);
+  opacity: 0;
+  overflow: visible;
+  pointer-events: none;
+  transform: scaleX(var(--dir));
+  transform-origin: center;
+}
+
+#clock-prop > svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+
+#clock-prop[data-visible="true"] {
+  opacity: 1;
 }
 
 .clock-alert-copy {
@@ -265,19 +290,22 @@ body.has-clock-display #completion-effect {
   top: calc(var(--pet-top) - 28px);
 }
 
-#pet.alarm-clock-entering .alarm-clock-shaker {
+#pet.alarm-clock-entering .alarm-clock-shaker,
+#clock-prop.alarm-clock-entering .alarm-clock-shaker {
   transform-box: fill-box;
   transform-origin: center;
   animation: alarm-clock-enter 0.52s cubic-bezier(0.2, 0.8, 0.25, 1) both;
 }
 
-#pet.alarm-clock-exiting .alarm-clock-shaker {
+#pet.alarm-clock-exiting .alarm-clock-shaker,
+#clock-prop.alarm-clock-exiting .alarm-clock-shaker {
   transform-box: fill-box;
   transform-origin: center;
   animation: alarm-clock-exit 0.44s ease-in both;
 }
 
-body.clock-alarm-ringing #pet .alarm-clock-shaker {
+body.clock-alarm-ringing #pet .alarm-clock-shaker,
+body.clock-alarm-ringing #clock-prop .alarm-clock-shaker {
   transform-box: fill-box;
   transform-origin: center;
   animation: alarm-clock-vibrate 0.78s ease-in-out infinite;
@@ -310,11 +338,11 @@ body.clock-alarm-ringing #pet .alarm-clock-shaker {
   40% { transform: translate(-1px, 0) rotate(-2deg); }
 }
 
-body.has-clock-display #pet {
+html[data-pet-surface="combined"] body.has-clock-display #pet {
   top: calc(var(--pet-top) - 42px);
 }
 
-body.has-clock-display #clock-alert {
+html[data-pet-surface="combined"] body.has-clock-display #clock-alert {
   top: calc(var(--pet-top) - 50px);
 }
 
@@ -445,8 +473,8 @@ body.has-clock-display #clock-alert {
 
 #performance-panel {
   position: absolute;
-  top: calc(var(--pet-top) + var(--pet-height) - 40px);
-  left: 8px;
+  top: var(--performance-panel-top, calc(var(--pet-top) + var(--pet-height) - 40px));
+  left: var(--performance-panel-left, 8px);
   z-index: 6;
   box-sizing: border-box;
   display: grid;
@@ -464,13 +492,13 @@ body.has-clock-display #clock-alert {
   line-height: 1.25;
   opacity: 0;
   pointer-events: none;
-  transform: translateY(4px);
+  transform: translate(var(--performance-panel-shift-x, 0%), 4px);
   transition: opacity 0.18s ease, transform 0.18s ease;
 }
 
 #performance-panel[data-visible="true"] {
   opacity: 1;
-  transform: translateY(0);
+  transform: translate(var(--performance-panel-shift-x, 0%), 0);
 }
 
 #performance-panel strong {
@@ -529,6 +557,96 @@ body.has-clock-display #clock-alert {
 #pet[data-character="blobfish-wotou"]::before { left: 18%; }
 #pet[data-character="blobfish-wotou"]::after { right: 18%; }
 
+/* Windows uses three transparent native windows: the compact pet window owns
+   movement/input, a larger permanently click-through scene owns passive art
+   and cards, and a compact alert window owns the two alarm buttons. */
+html[data-pet-surface="pet"] #bubble,
+html[data-pet-surface="pet"] #task-bubble,
+html[data-pet-surface="pet"] #clock-alert,
+html[data-pet-surface="pet"] #clock-display,
+html[data-pet-surface="pet"] #completion-effect,
+html[data-pet-surface="pet"] #performance-panel,
+html[data-pet-surface="pet"] #clock-prop {
+  display: none !important;
+}
+
+html[data-pet-surface="scene"],
+html[data-pet-surface="scene"] body {
+  width: 100% !important;
+  height: 100% !important;
+}
+
+html[data-pet-surface="scene"] #pet {
+  visibility: hidden;
+  pointer-events: none;
+}
+
+html[data-pet-surface="scene"] #clock-prop {
+  display: block;
+  top: var(--scene-top, 8px);
+  left: var(--scene-left, 8px);
+}
+
+html[data-pet-surface="scene"] #bubble,
+html[data-pet-surface="scene"] #task-bubble,
+html[data-pet-surface="scene"] #clock-alert,
+html[data-pet-surface="scene"] #clock-display,
+html[data-pet-surface="scene"] #performance-panel {
+  top: var(--scene-top, 8px) !important;
+  left: var(--scene-left, 8px) !important;
+  transform: none !important;
+}
+
+/* Rear carousel cards fan out by up to 16px. Give their scene anchor enough
+   real width so the layout solver accounts for that visible overflow too. */
+html[data-pet-surface="scene"] #task-bubble {
+  width: 312px;
+  height: 62px;
+}
+
+html[data-pet-surface="scene"] #bubble,
+html[data-pet-surface="scene"] #task-bubble,
+html[data-pet-surface="scene"] #performance-panel {
+  transition-property: opacity;
+}
+
+html[data-pet-surface="scene"] #clock-alert {
+  transform-origin: center;
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+
+html[data-pet-surface="scene"] #completion-effect {
+  top: var(--scene-effect-top, 8px);
+  left: var(--scene-effect-left, 8px);
+}
+
+html[data-pet-surface="alert"],
+html[data-pet-surface="alert"] body {
+  width: 100% !important;
+  height: 100% !important;
+}
+
+html[data-pet-surface="alert"] #bubble,
+html[data-pet-surface="alert"] #task-bubble,
+html[data-pet-surface="alert"] #clock-display,
+html[data-pet-surface="alert"] #completion-effect,
+html[data-pet-surface="alert"] #performance-panel,
+html[data-pet-surface="alert"] #clock-prop,
+html[data-pet-surface="alert"] #pet {
+  display: none !important;
+}
+
+html[data-pet-surface="alert"] #clock-alert {
+  top: 14px;
+  left: 14px;
+  transform: none;
+}
+
+html[data-pet-surface="alert"] #clock-alert[data-visible="true"] {
+  transform: none;
+}
+
 @media (prefers-reduced-motion: reduce) {
   #pet,
   #pet * {
@@ -540,7 +658,8 @@ body.has-clock-display #clock-alert {
   .task-card,
   .task-status-icon,
   #completion-effect,
-  #pet .alarm-clock-shaker {
+  #pet .alarm-clock-shaker,
+  #clock-prop .alarm-clock-shaker {
     animation: none !important;
     transition: none !important;
   }

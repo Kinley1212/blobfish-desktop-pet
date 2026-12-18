@@ -1,4 +1,7 @@
-const test = require('node:test');
+const nodeTest = require('node:test');
+// This module intentionally implements the native macOS .app updater. Windows
+// Local uses manual installer replacement until it has a dedicated updater.
+const test = process.platform === 'win32' ? nodeTest.skip : nodeTest;
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');

@@ -1,10 +1,20 @@
 const { execFile } = require('child_process');
 
-const VALID_STATUSES = new Set(['authorized', 'notDetermined', 'restricted', 'denied', 'writeOnly', 'unknown']);
+const VALID_STATUSES = new Set([
+  'authorized',
+  'notDetermined',
+  'restricted',
+  'denied',
+  'writeOnly',
+  'unavailable',
+  'unknown',
+]);
 const DEFAULT_MAX_NOTIFIED_ENTRIES = 12_000;
 const DEFAULT_NOTIFICATION_RETENTION_MS = 48 * 60 * 60 * 1000;
 const DEFAULT_WAKE_CATCH_UP_MS = 5 * 60 * 1000;
 const STARTING_GRACE_MS = 90 * 1000;
+const UPCOMING_NOTICE_MS = 15 * 60 * 1000;
+const BUSY_DAY_EVENT_THRESHOLD = 6;
 
 function parseCalendarOutput(output) {
   let parsed;
@@ -44,12 +54,19 @@ function parseCalendarOutput(output) {
 }
 
 function readCalendar(helperPath, options = {}, execFileImpl = execFile) {
-  const args = [options.requestAccess ? '--request-access' : '--status', '--minutes', String(options.horizonMinutes || 1440)];
+  const helperArgs = Array.isArray(options.helperArgs) ? options.helperArgs : [];
+  const args = [
+    ...helperArgs,
+    options.requestAccess ? '--request-access' : '--status',
+    '--minutes',
+    String(options.horizonMinutes || 1440),
+  ];
   return new Promise((resolve, reject) => {
     execFileImpl(helperPath, args, {
       timeout: 30000,
       maxBuffer: 1024 * 1024,
       signal: options.signal,
+      windowsHide: process.platform === 'win32',
     }, (error, stdout) => {
       if (error) {
         reject(new Error(`Calendar helper failed: ${error.message}`));
@@ -71,9 +88,13 @@ function dateKey(date) {
 class CalendarService {
   constructor(options) {
     this.helperPath = options.helperPath;
+    this.helperArgs = Array.isArray(options.helperArgs) ? [...options.helperArgs] : [];
     this.onEvent = options.onEvent;
     this.onStatus = options.onStatus || (() => {});
-    this.read = options.read || ((readOptions) => readCalendar(this.helperPath, readOptions));
+    this.read = options.read || ((readOptions) => readCalendar(this.helperPath, {
+      ...readOptions,
+      helperArgs: this.helperArgs,
+    }));
     this.now = options.now || (() => new Date());
     this.setInterval = options.setInterval || setInterval;
     this.clearInterval = options.clearInterval || clearInterval;
@@ -198,7 +219,7 @@ class CalendarService {
           this.rememberNotification(key, currentMs);
           this.onEvent({ type: 'starting', event });
         }
-      } else if (deltaMs > 0 && deltaMs <= 10 * 60 * 1000) {
+      } else if (deltaMs > 0 && deltaMs <= UPCOMING_NOTICE_MS) {
         const key = `upcoming:${baseKey}`;
         if (this.rememberNotification(key, currentMs)) {
           this.onEvent({ type: 'upcoming', event, minutes: Math.max(1, Math.ceil(deltaMs / 60000)) });
@@ -215,7 +236,7 @@ class CalendarService {
     const today = dateKey(now);
     const count = this.events.filter((event) => !event.allDay && dateKey(event.start) === today).length;
     const key = `busyDay:${today}`;
-    if (count >= 5 && this.rememberNotification(key, currentMs)) {
+    if (count >= BUSY_DAY_EVENT_THRESHOLD && this.rememberNotification(key, currentMs)) {
       this.onEvent({ type: 'busyDay', count });
     }
   }
@@ -267,7 +288,9 @@ class CalendarService {
 }
 
 module.exports = {
+  BUSY_DAY_EVENT_THRESHOLD,
   CalendarService,
+  UPCOMING_NOTICE_MS,
   parseCalendarOutput,
   readCalendar,
 };

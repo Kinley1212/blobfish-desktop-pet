@@ -20,10 +20,14 @@ test('config store writes validated settings atomically and reloads them', () =>
     next.pet.characterPackId = 'grass-buddy';
     next.pet.roamWhenTasks = false;
     next.pet.roamWhenNoTasks = true;
+    next.pet.flipOnBounce = false;
     next.startup.launchAtLogin = true;
     next.performance.panelEnabled = true;
     next.performance.autoQuitEnabled = true;
     next.performance.memoryLimitMb = 1536;
+    next.performance.panelSide = 'right';
+    next.performance.panelVerticalPosition = 0.85;
+    next.performance.panelDistance = 28;
     next.ui.locale = 'en';
     store.save(next);
 
@@ -35,14 +39,20 @@ test('config store writes validated settings atomically and reloads them', () =>
     assert.equal(reloaded.get().pet.characterPackId, 'grass-buddy');
     assert.equal(reloaded.get().pet.roamWhenTasks, false);
     assert.equal(reloaded.get().pet.roamWhenNoTasks, true);
+    assert.equal(reloaded.get().pet.flipOnBounce, false);
     assert.equal(reloaded.get().startup.launchAtLogin, true);
     assert.deepEqual(reloaded.get().performance, {
       panelEnabled: true,
       autoQuitEnabled: true,
       memoryLimitMb: 1536,
+      panelSide: 'right',
+      panelVerticalPosition: 0.85,
+      panelDistance: 28,
     });
     assert.equal(reloaded.get().ui.locale, 'en');
-    assert.equal(fs.statSync(reloaded.filePath).mode & 0o777, 0o600);
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(reloaded.filePath).mode & 0o777, 0o600);
+    }
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }
@@ -64,6 +74,7 @@ test('legacy stop-after-task setting migrates without losing user intent', () =>
     scale: 1,
     roamWhenTasks: true,
     roamWhenNoTasks: false,
+    flipOnBounce: true,
     moveAxis: 'horizontal',
     customization: {},
     accessories: {},
@@ -72,6 +83,19 @@ test('legacy stop-after-task setting migrates without losing user intent', () =>
   assert.deepEqual(validateConfig(legacy).performance, DEFAULT_CONFIG.performance);
   assert.deepEqual(validateConfig(legacy).greetings, DEFAULT_CONFIG.greetings);
   assert.deepEqual(validateConfig(legacy).ui, { locale: 'zh-CN' });
+});
+
+test('configs written before bounce and panel placement controls migrate to current defaults', () => {
+  const legacy = JSON.parse(JSON.stringify(DEFAULT_CONFIG));
+  delete legacy.pet.flipOnBounce;
+  delete legacy.performance.panelSide;
+  delete legacy.performance.panelVerticalPosition;
+  delete legacy.performance.panelDistance;
+  const result = validateConfig(legacy);
+  assert.equal(result.pet.flipOnBounce, true);
+  assert.equal(result.performance.panelSide, 'left');
+  assert.equal(result.performance.panelVerticalPosition, 0.5);
+  assert.equal(result.performance.panelDistance, 6);
 });
 
 test('interface locale is normalized without affecting the speech pack choice', () => {
@@ -156,4 +180,8 @@ test('invalid config is rejected without weakening validation', () => {
   invalid.greetings.workday.end = '11:00';
   invalid.performance.memoryLimitMb = 200;
   assert.throws(() => validateConfig(invalid), /between 800 and 1536/);
+
+  invalid.performance.memoryLimitMb = 1024;
+  invalid.performance.panelDistance = 29;
+  assert.throws(() => validateConfig(invalid), /between 2 and 28/);
 });

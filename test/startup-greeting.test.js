@@ -62,7 +62,9 @@ test('startup greeting store persists a private local-date marker and recovers f
 
     const reloaded = new StartupGreetingStore(directory);
     assert.equal(reloaded.load().lastGreetingDate, '2026-07-20');
-    assert.equal(fs.statSync(reloaded.filePath).mode & 0o777, 0o600);
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(reloaded.filePath).mode & 0o777, 0o600);
+    }
 
     fs.writeFileSync(reloaded.filePath, '{not json', 'utf8');
     assert.equal(reloaded.load().lastGreetingDate, null);

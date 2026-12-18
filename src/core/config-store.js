@@ -47,6 +47,7 @@ const DEFAULT_CONFIG = Object.freeze({
     scale: 1,
     roamWhenTasks: true,
     roamWhenNoTasks: false,
+    flipOnBounce: true,
     moveAxis: 'horizontal',
     customization: Object.freeze({}),
     accessories: Object.freeze({}),
@@ -56,6 +57,9 @@ const DEFAULT_CONFIG = Object.freeze({
     panelEnabled: false,
     autoQuitEnabled: false,
     memoryLimitMb: 1024,
+    panelSide: 'left',
+    panelVerticalPosition: 0.5,
+    panelDistance: 6,
   }),
   integrations: Object.freeze({ calendar: false, codex: true, claudeCode: true }),
   privacy: Object.freeze({ includeTaskTitles: false, includeCalendarTitles: true }),
@@ -220,6 +224,9 @@ function validateConfig(input) {
       roamWhenNoTasks: input.pet.roamWhenNoTasks === undefined
         ? !requireBoolean(input.pet.stopWhenAllTasksComplete, 'pet.stopWhenAllTasksComplete')
         : requireBoolean(input.pet.roamWhenNoTasks, 'pet.roamWhenNoTasks'),
+      flipOnBounce: input.pet.flipOnBounce === undefined
+        ? DEFAULT_CONFIG.pet.flipOnBounce
+        : requireBoolean(input.pet.flipOnBounce, 'pet.flipOnBounce'),
       // Only 'vertical' opts into vertical roaming; anything else (including
       // undefined from configs written before this feature) stays horizontal.
       moveAxis: input.pet.moveAxis === 'vertical' ? 'vertical' : 'horizontal',
@@ -237,6 +244,13 @@ function validateConfig(input) {
       panelEnabled: requireBoolean(performance.panelEnabled, 'performance.panelEnabled'),
       autoQuitEnabled: requireBoolean(performance.autoQuitEnabled, 'performance.autoQuitEnabled'),
       memoryLimitMb: requireNumber(performance.memoryLimitMb, 'performance.memoryLimitMb', 800, 1536),
+      panelSide: performance.panelSide === 'right' ? 'right' : 'left',
+      panelVerticalPosition: performance.panelVerticalPosition === undefined
+        ? DEFAULT_CONFIG.performance.panelVerticalPosition
+        : requireNumber(performance.panelVerticalPosition, 'performance.panelVerticalPosition', 0, 1),
+      panelDistance: performance.panelDistance === undefined
+        ? DEFAULT_CONFIG.performance.panelDistance
+        : requireNumber(performance.panelDistance, 'performance.panelDistance', 2, 28),
     },
     integrations: {
       calendar: requireBoolean(input.integrations.calendar, 'integrations.calendar'),

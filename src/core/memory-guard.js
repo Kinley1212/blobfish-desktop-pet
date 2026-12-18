@@ -45,20 +45,22 @@ class MemoryGuard {
     }
 
     const updateBlocked = Boolean(blockers.updateInstalling);
-    const normalBlocked = updateBlocked || Boolean(
-      blockers.settingsOpen
+    const busyBlocked = Boolean(
+      blockers.tasksActive
+      || blockers.settingsOpen
       || blockers.clockOpen
       || blockers.dialogueOpen
       || blockers.alarmRinging,
     );
+    const quitBlocked = updateBlocked || busyBlocked;
     if (this.emergencySince !== null && now - this.emergencySince >= this.timing.emergencySustainedMs) {
-      return updateBlocked
-        ? { action: 'deferred', reason: 'update-installing' }
+      return quitBlocked
+        ? { action: 'deferred', reason: updateBlocked ? 'update-installing' : 'busy' }
         : { action: 'quit', reason: 'emergency', memoryMb, limitMb };
     }
     if (now - this.highSince >= this.timing.sustainedMs) {
-      return normalBlocked
-        ? { action: 'deferred', reason: 'busy' }
+      return quitBlocked
+        ? { action: 'deferred', reason: updateBlocked ? 'update-installing' : 'busy' }
         : { action: 'quit', reason: 'sustained', memoryMb, limitMb };
     }
     return { action: 'none', reason: 'observing' };

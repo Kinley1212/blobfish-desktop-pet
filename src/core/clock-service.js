@@ -13,6 +13,16 @@ const {
 const MAX_SCHEDULER_DELAY_MS = 30 * 1000;
 const MIN_SCHEDULER_DELAY_MS = 100;
 
+function semanticClockState(state) {
+  const { lastReconciledAtMs: _lastReconciledAtMs, ...semanticState } = state;
+  return semanticState;
+}
+
+function hasSemanticClockStateChange(previousState, nextState) {
+  return JSON.stringify(semanticClockState(previousState))
+    !== JSON.stringify(semanticClockState(nextState));
+}
+
 class ClockService {
   constructor(store, options = {}) {
     if (!store || typeof store.load !== 'function' || typeof store.save !== 'function') {
@@ -52,7 +62,10 @@ class ClockService {
   }
 
   persist(nextState, options = {}) {
-    this.state = this.store.save(nextState);
+    const validated = validateClockState(nextState);
+    this.state = hasSemanticClockStateChange(this.state, validated)
+      ? this.store.save(validated)
+      : validated;
     this.onChange(this.getState(), options);
     this.arm();
     return this.getState();
@@ -82,7 +95,9 @@ class ClockService {
         makeId: () => this.makeId(),
       },
     );
-    this.state = this.store.save(result.state);
+    this.state = hasSemanticClockStateChange(this.state, result.state)
+      ? this.store.save(result.state)
+      : result.state;
     this.onChange(this.getState(), { reason: 'reconcile' });
     if (result.events.due.length) this.onDue(result.events.due.map((entry) => ({ ...entry })));
     if (result.events.missed.length) this.onMissed(result.events.missed.map((entry) => ({ ...entry })));
@@ -218,4 +233,5 @@ module.exports = {
   ClockService,
   MAX_SCHEDULER_DELAY_MS,
   MIN_SCHEDULER_DELAY_MS,
+  hasSemanticClockStateChange,
 };

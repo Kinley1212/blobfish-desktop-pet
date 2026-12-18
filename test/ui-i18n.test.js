@@ -24,6 +24,15 @@ test('interface locale supports Chinese and English with a safe Chinese fallback
   assert.equal(normalizeLocale('fr'), 'zh-CN');
   assert.equal(t('en', '任务状态'), 'Task status');
   assert.equal(t('zh-CN', '任务状态'), '任务状态');
+  assert.equal(t('en', '请选择开始时间。'), 'Choose a start time.');
+  assert.equal(
+    t('en', '保存失败：{message}', { message: 'disk full' }),
+    'Could not save settings: disk full',
+  );
+  assert.equal(
+    t('en', '断开水滴鱼与 {name} 的状态连接？', { name: 'Codex' }),
+    'Disconnect the pet from Codex task status?',
+  );
 });
 
 test('character-specific English settings copy keeps each character voice', () => {

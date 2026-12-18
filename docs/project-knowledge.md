@@ -1,15 +1,17 @@
 # 水滴鱼项目经验与维护决策
 
-更新日期：2026-09-08
-当前发布基线：`v2.7.4`
-当前开发分支：`main`
+整理日期：2026-10-19
+当前本地源码基线：`v2.9.1`（本轮未联网核验发布状态）
+当前开发分支：`codex/runtime-stability-optimization`
+
+当前目录、清理范围与验证状态见 [项目交接](../HANDOFF.md)。旧记录中的测试结果仅代表当时验证。
 
 本文只记录已经从代码、测试或人工验证中确认的事实、约束和决策。尚未验证的猜测不得写成结论；每轮维护结束前应同步更新本文。
 
 ## 1. 维护规则
 
-- 正式产品是 Swift/AppKit 原生应用，主代码位于 `native-appkit/Sources/BlobfishNative`。
-- 仓库保留旧 Electron 实现用于资源、兼容逻辑及测试参考，不能在未核对引用关系时整目录删除。
+- macOS 正式产品是 Swift/AppKit 原生应用，主代码位于 `native-appkit/Sources/BlobfishNative`。
+- Electron 实现同时承担 Windows x64 本地版运行时及共享资源／兼容逻辑，已不只是旧版参考；不能在未核对 Windows 引用关系时整目录删除。
 - 修改必须从最新 `main` 建立 `codex/...` 分支，通过小步提交保留回滚点。
 - 不用隐藏 UI、吞异常、写死结果或关闭校验来掩盖底层问题。
 - 私钥、Token、证书和建箱密语不得写入仓库、日志或本文。
@@ -52,11 +54,14 @@
 - 边界碰撞现在使用自己与访客鱼身体的联合移动区域；任务卡、气泡、性能面板等附着 UI 不参与物理碰撞。
 - 主窗口现在是 `340×165` 的 artwork panel，只承载自己与访客角色；拖动、fling、自动上下/左右游动及四边碰撞继续只使用角色 artwork 的联合边界。
 - 附着 UI 使用独立 overlay panel；它从编队当前所在 `NSScreen.visibleFrame` 计算完全在屏幕内、最大 `800×600` 的 scene canvas，再把角色屏幕坐标转换成 panel-local 坐标。角色位于任意屏幕精确边缘时都可向屏幕内部换位，不再受旧 `340×300` local canvas 限制，也避免在 4K 屏幕上重绘整块 visibleFrame。
+- Windows Electron 版采用三窗口职责分离：pet BrowserWindow 只承载角色身体和物理运动，永久鼠标穿透的 scene BrowserWindow 承载任务、倒数、闹钟道具、普通台词和性能面板，紧凑 alert BrowserWindow 只承接稍后提醒／关闭操作；`src/core/pet-scene-layout.js` 是统一布局入口。附着 UI 不得重新扩大角色碰撞范围，也不得为可交互卡片临时解锁整块 scene window。
+- Windows 的 hover 判定由主进程按 pet window 的真实屏幕矩形探测光标，不能依赖 `setIgnoreMouseEvents(..., { forward: true })`。hover 只影响自主游动；fling 期间经过鼠标仍要保持惯性和边界反弹。
 - overlay panel 默认忽略鼠标，只在指针逐项命中未读角标、可点击消息气泡或闹钟按钮时接收事件；禁止用多个控件的外接矩形命中，否则透明间隙会形成 invisible wall。
 - 靠近屏幕边缘时，附着 UI 应翻侧、压缩或换位，不能通过移动角色来迁就附着 UI。
 - 拖动、fling、自动游动和屏幕碰撞必须由同一个运动状态模型控制，避免多份基线和坐标互相覆盖。
 - hover、菜单、互动或拖动暂停时，角色的 `bobElapsed` 相位应冻结，显示振幅在约 0.2 秒内平滑收敛到静止位；恢复时平滑放大并从冻结相位续播。该过渡只改变 artwork layer，不得改写 panel origin、惯性速度或边界基线。
 - hover 只暂停自主游动；当 `flingVelocity` 仍有效时，角色经过鼠标不得暂停，惯性衰减和边界反弹必须继续。菜单、明确互动和重新拖动仍有更高暂停优先级，使用户可以主动截停甩动中的角色。
+- 移动热路径复用由 `NSApplication.didChangeScreenParametersNotification` 更新的 visible-frame 快照；角色原点未改变时不得重复同步 scene overlay。fling 的位移与衰减统一把单帧 elapsed 限制在 `0...0.05`，避免主线程卡顿或唤醒后瞬移到边界。
 
 ## 4. 桌面显示模块
 
@@ -118,7 +123,10 @@
 - 设置窗口从隐藏状态重新打开时会刷新配置、时钟和 Messenger 草稿；窗口已经可见时再次唤起不得覆盖未保存编辑。
 - 右键快捷开关修改游动、性能面板或开机启动后，只合并这四个字段到已打开的设置草稿；其他未保存编辑必须保留。
 - Messenger 的后台状态观察只刷新联系人、身份和鱼鱼码等运行状态，不能覆盖正在编辑的名称与偏好草稿。
+- 鱼鱼状态由右键菜单控制，不属于设置页偏好草稿；保存鱼友偏好前必须合并 service 中最新的 `currentStatus`，避免旧设置窗口把刚切换的状态覆盖回去。
+- 整合状态检查以 provider 的 busy 集合去重；设置 ViewModel 初始化不得与首次显示各启动一轮相同 CLI，重复点击连接也不得并发启动同一 provider 操作。
 - 设置窗口仅在可见期间每秒刷新「计时快照」，用于更新倒数、暂停、响铃等即时状态，关闭时必须取消，避免隐藏窗口持续唤醒。声音/外观等未保存草稿必须与快照分离，刷新不得整份覆盖用户编辑。
+- Windows 专用平台文案必须在通用 i18n、角色文案和配置渲染之后重新应用。`applyUiLocale`、角色 copy 与 `renderConfig` 都可能覆盖相同节点，不能只在初始化时调用一次 `applyPlatformCopy()`；新增平台文案时要在这些渲染末尾保持重入顺序。
 - 性能面板的左右、垂直位置和与角色距离都写入 `AppConfig.performance`；新增字段必须通过默认配置合并兼容旧 `settings.json`。
 - 建立鱼鱼身份会先在本地检查名称、HTTPS 中转地址和 16–256 字符设置密钥，再用真实建箱请求验证中转；设置密钥提交成功后立即清空。
 - Messenger 偏好保存失败必须抛回设置页，设置页不得在服务回滚后继续显示「已保存」。
@@ -138,12 +146,14 @@
 - 闹钟只允许 `size` 等比例缩放，解析器强制 `width = 1`、`height = 1`，捏鱼页不得显示宽度/高度滑杆；原生与共享 Electron 正规化及中心原点变换必须一致。
 - 闹钟样式选择与位置调节都在「角色与动作 → 饰品」中；样式通过 ClockService 立即安全保存，位置/大小仍按角色和样式写入主设置草稿并随「应用」保存。捏鱼预览必须使用真实选中的闹钟 ID。
 - 右键「闹钟与计时器…」打开独立 `ClockQuickWindowController`，与桌面鱼、右键快速计时及完整设置共用唯一 ClockService；快捷窗不得创建第二份状态或打开大型设置窗口。
+- 快捷闹钟窗口与设置页一样使用系统语义背景、卡片色、分隔线和 Material，不得把固定浅色 surface 与 Dark Aqua 动态文字混用。
 - 未读提示不再使用红色胶囊。四个既有 ID 现分别是海葵举旗邮箱、月贝封信、鳐鱼飞信与海瓶漂流信；默认仍为 `message-mailbox`，数字直接印在邮旗、封印或信纸等物件内部。
 - 消息素材重做时必须保留 `PetView.unreadCountRect` 的四个数字承载区与既有文字颜色契约；否则即使 SVG 本身合法，运行时未读数字仍可能落到错误位置或失去对比。
 - 正式闹钟只要存在启用项便会让角色持钟。
 - 快速计时剩余时间 `<= 15 分钟` 时持钟，超过 15 分钟不持钟；暂停、恢复、延长、取消及到期都必须重新计算。
 - 当前四款闹钟与四款消息素材均为项目从零绘制的 CC0-1.0 SVG，不含 Apple 或第三方图形路径；来源与授权声明保存在各 pack 的 `SOURCE.md` 及 `design/vi-assets/LICENSE.md`。
 - 所有闹钟、计时和稍后提醒变更使用「复制状态→写盘→提交内存」的交易顺序；写盘失败时内存状态不得假成已修改。
+- 右键计时器子菜单在建立状态菜单时只创建一次；每秒 clock tick 只更新剩余时间、暂停／继续及本地化标题，不得反复分配整组 `NSMenu` / `NSMenuItem`。
 - 到点轮询只有在 ringing 状态保存成功后才发出声音和台词；保存失败时保留未到点状态重试，且同一失败周期只报错一次。
 - `clock-state.json` 不安全或损坏时会延后上报，不再静默当成空闹钟列表。
 
@@ -151,16 +161,24 @@
 
 - `CalendarService`、`RoutineService` 和 `TaskMonitor` 必须具备幂等 `start`；`stop` 通过 run generation 使旧权限回调、电池轮询和后台任务结果失效。
 - TaskMonitor 必须在进入后台队列前快照 provider 集合和标题隐私开关，不可在主线程修改 `Set` 时从后台同步读取。
+- TaskMonitor 对相同的 `TaskSnapshot` 只交付一次；没有启用 provider 时直接返回 idle，不读取 lease 目录。每次重新 `start` 必须重置去重器，确保新的观察周期仍会交付首个状态；连续相同的读取错误只记录一次，成功恢复后才允许再次报告。
+- 任何活动任务都阻止 idle chatter；任务是否允许角色继续游动由 `roamWhenTasks` 独立决定，不能再用 movement pause 间接推导台词 gate。
+- 内存保护退出必须尊重活动任务、设置窗口、快捷时钟、正在响铃的提醒和更新安装。Electron `MemoryGuard` 的普通持续阈值与 emergency 阈值使用同一组 blockers；blocker 解除后若压力仍在才允许退出。
+- PerformanceMonitor 使用 `disabled / memoryOnly / full` 三态策略：性能面板与自动退出都关闭时不建立 Timer；只开自动退出时仅读取 app memory；只有性能面板开启时才采集完整系统与进程 CPU/RAM。面板必须同时显示 app CPU、app RAM 百分比和 app RAM MB，不能用系统 RAM 百分比替代 `appMemoryPercent`。
+- 日历 upcoming 阈值统一为 15 分钟，busy-day 计数阈值统一为 6 个非全天事件；Swift EventKit 与 Electron calendar helper 路径的阈值常量必须保持一致。
+- Electron ClockService 每次 reconcile 仍更新内存中的 `lastReconciledAtMs` 并发出 change，但只有闹钟、计时器、提醒或偏好等语义状态变化才写盘；单纯时间戳推进和 no-op 偏好更新不得形成固定频率磁盘写入。
 - 作息与日历提醒的去重键使用 FIFO 有界历史；达到容量时只淘汰最旧键，不能 `removeAll` 导致当前提醒在 30–60 秒内重复。
 - 整合插件与原生更新共用可恢复目录替换；新目录安装失败时恢复 backup，若恢复也失败必须显式报告双重失败。2026-09-08 更新后退出卡住的采样与修复记录见 docs/update-termination.md：串门收尾在调用 NSApp.terminate 前执行、独立 3 秒期限；applicationShouldTerminate 直接 terminateNow，重启助手等待旧 PID 退出后才打开新版。菜单栏使用透明原色粉鱼 SVG，禁止 emoji 或不透明底板。
 - 更新安装失败时清理 `.installing` 临时应用；成功后 backup 清理失败刻意保留隐藏备份，因新版已在目标位置，不虚报「安装失败」。
 - 版本比较支持 SemVer prerelease；正式 `2.3.0` 高于 `2.3.0-beta.1`，不可把无法解析的当前版本当成「已是最新」。
 - 限制：外部 CLI 市场/插件命令可能在后续命令失败前已修改第三方工具状态；当前只能保证本地 managed integration 目录回滚，完整外部回滚需要 Codex/Claude CLI 提供可靠的反向操作。
-- 限制：更新器的 `ditto` 和 `codesign` 验证仍是后台同步进程，没有超时上限；异常系统状态下可能使安装回调长时间不返回，后续应与 IntegrationManager 共用带超时的进程执行器。
+- 更新器的 `ditto` / `codesign` 与作息服务的 `pmset` 统一经有界进程执行器运行；不需要输出的命令写入 null device，需要输出时必须并发排空 Pipe。超时后先 TERM、再 KILL，不能让安装或电池轮询永久等待。
+- 限制：IntegrationManager 仍有自己的命令执行器；进程结束后读取线程的等待尚未统一到有界执行器，后续应合并实现并保留 stderr 摘要。
 
 ## 9. 测试重点
 
 - Messenger：单飞轮询、重复 ID 去重、未知信封处理、内存记录上限及状态通知。
+- Messenger 边界：普通加密往返、超过 4096-byte combined data 的发送拒绝、Vault／历史 save 与 load 大小上限一致，以及 A/B 两个联系人的未读互不清除。
 - 串门：关闭、静音、封锁；水平/垂直游动、拖动、fling、fling 穿过鼠标及四边碰撞。
 - 多屏：屏幕接缝、拔除屏幕、不同角色尺寸和 `0.65...1.5` 缩放。
 - 布局：任务卡、性能面板、牵手栏、1–3 条双方气泡、闹钟和倒数的组合不重叠。
@@ -172,6 +190,10 @@
 - 快捷传话：覆盖单击、双击、4 pt 拖动阈值、首次显示前定位、四边候选位、负坐标和异高多屏幕；隐藏的发消息窗口不得接收逐帧重定位。
 - 持久化：时钟回滚、到点保存失败不提醒、Messenger 未落盘不确认、不安全状态文件拒绝。
 - 生命周期：身份延后创建后启动轮询、重复 start 不重复 Timer、stop 后旧回调不回流。
+- 常驻性能：关闭功能时 PerformanceMonitor 不排程、auto-quit-only 不读取系统指标、相同任务快照不触发 UI 更新、静止角色不逐帧同步 overlay。
+- 活动 gate：任一 active task 阻止 idle chatter，并同时覆盖普通／emergency 内存退出；设置、快捷时钟、响铃和更新安装 blockers 也需逐项覆盖。
+- 日历与性能：验证 `15 分钟 / 6 事件` 边界、app CPU、app RAM 百分比与 MB，以及物理内存不可用时的安全占位。
+- 子进程：覆盖超过 Pipe 容量的输出仍可完成，以及挂起命令会在 deadline 后终止。
 - 回滚：目录替换失败恢复 backup 并清理 temporary，开机启动配置保存失败回滚系统注册。
 - 视觉资源静态验证：闹钟／消息 SVG 可解析、无主动内容与外部引用、无可见描边、设计源和运行时逐字一致；这些检查不能替代人工视觉 QA。
 - 语言：四包事件集合一致，中英文同角色新增事件计数对齐，原始台词保持逐字不动，条件只使用共享白名单。
@@ -185,3 +207,23 @@
 - ad-hoc 身份无法保证跨版本稳定；私钥读取只允许在用户明确点击解锁后发生，首次解锁或身份变化时仍可能出现系统授权。
 - macOS 首次打开可能要求用户在“系统设置 → 隐私与安全性”中明确允许；项目不得自动执行 `xattr`、关闭 Gatekeeper、绕过完整性校验或降低更新校验。
 - 一键更新依赖与芯片匹配的完整 ZIP、正确 SHA-256 和更新清单。
+
+## 11. Windows 本地版
+
+- Windows 产品边界是「纯本地桌宠」：移除串门、鱼鱼传话、鱼鱼码／私钥／消息历史、独立角色对话、聊天邀请和小游戏；普通角色台词、点击／抚摸反应与任务状态气泡必须保留。「不要对话」不能实现成完全禁用语言包或气泡。
+- `src/core/product-profile.js` 是运行时和打包的共同边界。Windows preload 不暴露聊天 API，主进程不注册聊天 IPC／邀请 Timer，打包还排除专用对话代码、对话包、小游戏与消息提示饰品；不能只隐藏菜单入口后仍把功能代码打进包。
+- sandboxed preload 只能使用 Electron 提供的受限 `require`；平台 gate 必须保持自包含，不能为了读取 product profile 在 preload 中 `require('./core/...')`。
+- Windows 托盘必须使用真实 ICO；空 `nativeImage` 加菜单栏文字只适用于 macOS，在 Windows 会产生不可发现的托盘入口。左键托盘打开设置，右键保留快捷菜单。
+- 电池通过 PowerShell CIM `Win32_Battery` 读取；没有电池时返回 `unavailable` 并静默跳过。日历通过本机 Classic Outlook COM 只读默认日历，不存在时返回合法 `unavailable`；不能把 EventKit helper 当成 Windows 可执行文件。
+- Windows 任务桥以 AppData 下的稳定伪 socket 路径为输入，将路径哈希为 named pipe。主进程、AgentBridge、IntegrationManager 与 PowerShell sender 必须收到同一个原始绝对路径；settings 与 lease 目录也从原始路径的 dirname 推导。若未来改传 `\\.\pipe\...`，这些目录必须显式传递，不能从 pipe 名反推。
+- PowerShell sender 限制 stdin、provider、事件、session／turn ID 和 lease 大小；只传白名单状态元数据。Codex／Claude hooks 使用本地 sender 和 named pipe，不移植 macOS Unix socket 二进制。读取旧 lease、判断 generation 与原子替换必须处于同一个 session lock：延迟旧 start 不得覆盖 newer active / terminal，终态不得复活，prune 遇 refresh lock 必须 defer。
+- Windows PowerShell 5.1 冷启动可能超过原生 sender 的 2 秒预算；重写后的 Codex／Claude hook timeout 至少为 5 秒但仍保持有界，不能因为沿用 macOS 数值而随机丢失首条任务事件。
+- Windows 系统音效使用 Windows Media / SystemSounds 的固定映射，找不到文件时退回系统 beep；不得重分发 Apple 系统声音。
+- Windows Portable 的 `process.execPath` 是临时解压后的内部程序，不能写入登录启动项；`src/core/startup-launch.js` 必须优先采用 electron-builder 注入的 `PORTABLE_EXECUTABLE_FILE` 外层路径。NSIS 安装版没有该变量时才回落到稳定的 `process.execPath`。
+- 闹钟规则、边界翻转与性能面板位置使用共享配置迁移：快速计时只在最后 15 分钟持钟；性能面板保存左右、垂直位置与 2–28 px 距离，并显示 app CPU / RAM；旧配置必须得到安全默认值。
+- Windows 设置页和快捷闹钟必须跟随 `prefers-color-scheme`，窗口加载底色也需根据 `nativeTheme` 选择，避免固定浅底与深色动态文字混用。平台专用文案要在每轮 i18n／config 渲染后重应用；自动化 CSS 和文案顺序回归都不是人工视觉验收。
+- Windows 当前仅 x64，产物为 per-user NSIS、Portable EXE 与 ZIP。包版本由 `native-appkit/App/Info.plist` 注入，根 `package.json` 暂时保留 Electron 历史版本 `1.4.5`；建立统一版本源前不要手改两份版本冒充同步。
+- Windows x64 已接入应用内 NSIS 更新：只信任专用 `blobfish-windows-latest.json`、固定 Setup 名称与官方 Release URL，下载时校验声明大小和 SHA-256，启动前再次校验；固定参数以 `shell: false` 启动当前用户安装器，静默安装必须包含 electron-builder NSIS 的 `--force-run` 才会在覆盖后重新打开新版。更新协议不要求代码签名，但包仍未签名，SHA-256 不等于验证发布者，SmartScreen 风险必须如实提示。
+- 正式 tag workflow 已配置 Windows x64 build，并把 Setup、Portable、ZIP、SHA256SUMS 与稳定版专用 manifest 附到同一个 GitHub Release；Pre-release 不写稳定频道 manifest。`windows-local.yml` 仍是测试、包结构／PowerShell smoke 与短期 Actions artifact 的验证 workflow，不代替正式发布。
+- Windows 日历只支持本机 Classic Outlook 默认日历；New Outlook 没有当前 COM 入口，应明确返回 `unavailable`，不得笼统写成「Outlook 均支持」。
+- 截至 2026-08-23，新 Windows CI／正式 tag 流程尚无受确认的成功运行，真机与 GUI 仍未验收；非 Windows 主机不得声称已生成或运行 EXE。发布前须在真实 Windows 验证 NSIS／Portable／ZIP、应用内更新、托盘、登录启动、PowerShell sender→named pipe、Classic Outlook / New Outlook 降级、DPI、多屏与拖甩边界；视觉部分仍需维护者明确批准。
