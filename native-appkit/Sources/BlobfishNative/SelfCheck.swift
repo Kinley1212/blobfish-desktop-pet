@@ -106,6 +106,8 @@ enum SelfCheck {
             ("system RAM excludes reclaimable cache", systemRAMExcludesReclaimableCache),
             ("performance panel stays on canvas", performancePanelStaysOnCanvas),
             ("performance bars nest and animate", performanceBarsNestAndAnimate),
+            ("AI quota snapshot and reset timing", aiUsageSnapshotAndResets),
+            ("AI quota and performance panels fit together at the screen edge", aiUsagePanelAvoidsPerformance),
             ("pet reaction geometry", petReactionGeometry),
             ("fish launch interaction returns to its original position", fishLaunchInteractionReturns),
             ("task carousel geometry", taskCarouselGeometry),
@@ -2433,6 +2435,59 @@ enum SelfCheck {
             print("  lower=\(lowerLeft), upper=\(upperRight), clamped=\(clamped), safe=\(safeCanvas)")
         }
         return valid
+    }
+
+    private static func aiUsageSnapshotAndResets() throws -> Bool {
+        let snapshot = try AIUsageSnapshot.decode(Data("""
+        {
+          "schemaVersion": 1,
+          "providers": [
+            {"id":"codex:work","provider":"codex","stale":false,"windows":[]},
+            {"id":"codex","provider":"codex","stale":false,"windows":[
+              {"kind":"fiveHour","durationMinutes":300,"remainingPercent":42,"resetsAt":"2026-12-12T08:00:00Z"}
+            ]},
+            {"id":"claudeCode","provider":"claudeCode","stale":true,"windows":[
+              {"kind":"weekly","remainingPercent":0}
+            ]},
+            {"id":"antigravity","provider":"antigravity","stale":false,"windows":[
+              {"kind":"custom","durationMinutes":1440,"scope":"Gemini","resetsAt":"2026-12-13T08:00:00Z"},
+              {"kind":"weekly","scope":"Claude and GPT","remainingPercent":71}
+            ]}
+          ]
+        }
+        """.utf8))
+        guard let codex = snapshot.reading(for: .codex)?.windows.first,
+              let reset = codex.resetsAt,
+              let claude = snapshot.reading(for: .claudeCode),
+              let antigravity = snapshot.reading(for: .antigravity) else { return false }
+        let before = reset.addingTimeInterval(-90)
+        return codex.remaining(at: before) == 42
+            && codex.remaining(at: reset) == nil
+            && claude.stale && claude.windows.first?.remaining(at: before) == 0
+            && antigravity.windows.map(\.scope) == ["Gemini", "Claude and GPT"]
+            && antigravity.windows[0].remaining(at: before) == nil
+            && AIUsagePanel.resetLabel(reset, now: before, locale: "en").hasSuffix("2m left")
+            && AIUsagePanel.resetLabel(reset, now: reset, locale: "en") == "Reset due · waiting for update"
+            && AIUsagePanel.resetLabel(nil, now: reset, locale: "en") == "Reset time unknown"
+            && (try? AIUsageSnapshot.decode(Data(#"{"schemaVersion":2,"providers":[]}"#.utf8))) == nil
+    }
+
+    private static func aiUsagePanelAvoidsPerformance() -> Bool {
+        let canvas = CGRect(x: 0, y: 0, width: 800, height: 600)
+        let character = CGRect(x: 655, y: 10, width: 129, height: 90)
+        let layout = PetSceneLayoutCoordinator.layout(PetSceneLayoutInput(
+            canvas: canvas, characterBounds: character, companionBounds: nil,
+            timerSize: nil, visitStatusSize: nil, clockAlertSize: nil, taskStackSize: CGSize(width: 294, height: 61),
+            ownerSpeechSize: nil, ownerFriendBubbleSizes: [], visitorFriendBubbleSizes: [],
+            performancePanelSize: PerformancePanelGeometry.size(for: character),
+            performancePanelSide: "right", performancePanelVerticalPosition: 0.5, performancePanelDistance: 6,
+            aiUsagePanelSize: CGSize(width: 226, height: 356)
+        ))
+        guard let quota = layout.aiUsagePanelRect, let performance = layout.performancePanelRect,
+              let tasks = layout.taskStackRect else { return false }
+        return canvas.contains(quota) && [character, performance, tasks].allSatisfy {
+            PetSceneLayoutCoordinator.intersectionArea(quota, $0) == 0
+        }
     }
 
     private static func performanceBarsNestAndAnimate() -> Bool {

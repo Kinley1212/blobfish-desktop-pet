@@ -29,6 +29,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var routineService: RoutineService?
     private var calendarService: CalendarService?
     private var performanceMonitor: PerformanceMonitor?
+    private let aiUsageMonitor = AIUsageMonitor()
     private var messengerService: FishMessengerService?
     private var statusItem: NSStatusItem?
     private var localizedMenuItems: [(item: NSMenuItem, chinese: String, english: String)] = []
@@ -445,6 +446,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         performance.onSustainedMemoryLimit = { [weak self] in self?.handleSustainedMemoryLimit() }
         performanceMonitor = performance
         performance.start()
+        aiUsageMonitor.onReading = { [weak self] reading in
+            self?.panelController.updateAIUsage(reading)
+        }
+        syncAIUsageMonitoring()
 
         let leaseDirectory = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/BlobfishDesktopPet/agent-task-leases", isDirectory: true)
@@ -477,6 +482,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         routineService?.stop()
         calendarService?.stop()
         performanceMonitor?.stop()
+        aiUsageMonitor.stop()
         messengerService?.stop()
         chatInviteTimer?.invalidate()
         panelController?.stop()
@@ -1003,6 +1009,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         )
     }
 
+    private func syncAIUsageMonitoring() {
+        if runtime.config.performance.aiUsageEnabled {
+            aiUsageMonitor.start()
+        } else {
+            aiUsageMonitor.stop()
+            panelController.updateAIUsage(nil)
+        }
+    }
+
     @objc private func toggleLaunchAtLogin() {
         let previous = runtime.config.startup.launchAtLogin
         let desired = !previous
@@ -1404,6 +1419,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     }
                 }
                 self.syncPerformanceMonitoringPolicy()
+                self.syncAIUsageMonitoring()
                 if !self.runtime.config.performance.panelEnabled { self.panelController.updatePerformance(nil) }
                 self.calendarService?.stop()
                 self.calendarService?.start()

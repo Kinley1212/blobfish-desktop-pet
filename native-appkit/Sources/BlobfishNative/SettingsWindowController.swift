@@ -1769,6 +1769,13 @@ struct BrandedSettingsView: View {
         SettingsPage(title: t("性能与更新", "Performance & Updates"), subtitle: t("控制资源显示与内存保护。", "Control resource visibility and memory protection.")) {
             SettingsCard {
                 Toggle(t("显示 CPU / 内存面板", "Show CPU / memory panel"), isOn: $model.draft.performance.panelEnabled)
+                Toggle(t("显示 AI 用量", "Show AI usage"), isOn: $model.draft.performance.aiUsageEnabled)
+                Text(t(
+                    "打开 UsageNow 并启用 Codex、Claude Code 和 Antigravity。这里显示剩余额度和重置时间。",
+                    "Open UsageNow and enable Codex, Claude Code and Antigravity to see remaining quota and reset times."
+                ))
+                .font(.caption)
+                .foregroundStyle(.secondary)
                 VStack(alignment: .leading, spacing: 8) {
                     Text(t("面板位置", "Panel position")).font(.headline)
                     Picker("", selection: $model.draft.performance.panelSide) {
@@ -1793,7 +1800,7 @@ struct BrandedSettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 }
-                .disabled(!model.draft.performance.panelEnabled)
+                .disabled(!model.draft.performance.panelEnabled && !model.draft.performance.aiUsageEnabled)
                 Toggle(t("内存持续过高时自动退出", "Quit after sustained high memory"), isOn: $model.draft.performance.autoQuitEnabled)
                 Stepper(t("内存上限：\(Int(model.draft.performance.memoryLimitMb)) MB", "Memory limit: \(Int(model.draft.performance.memoryLimitMb)) MB"), value: $model.draft.performance.memoryLimitMb, in: 800...1536, step: 64)
                 Toggle(t("开机自动打开", "Launch at login"), isOn: $model.draft.startup.launchAtLogin)
